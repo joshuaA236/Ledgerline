@@ -21,6 +21,8 @@ from urllib.request import Request, urlopen
 
 from ledgerline.db import APP_DIR, connect, initialize
 from ledgerline.quant import QUANT_MODEL_VERSION, bootstrap_ranges, correlation, historical_metrics, portfolio_beta
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
@@ -31,6 +33,15 @@ CATEGORIES = [
     "Transfers", "Other",
 ]
 BUDGET_CATEGORIES = [category for category in CATEGORIES if category not in {"Income", "Transfers"}]
+CONSENT_VERSION = "1.1"
+ASSET_CLASS_BY_TICKER = {
+    "BND": "U.S. bonds",
+    "SCHD": "U.S. dividend equities",
+    "VOO": "U.S. large-cap equities",
+    "VTI": "U.S. total-market equities",
+    "VTIP": "U.S. inflation-protected bonds",
+    "VXUS": "International equities",
+}
 CATEGORY_HINTS = {
     "housing": ("rent", "mortgage", "property management"),
     "groceries": ("grocery", "market", "supermarket", "whole foods", "trader joe"),
@@ -162,6 +173,76 @@ def _parse_ofx(content: str) -> tuple[list[dict[str, str]], float | None]:
         })
     balance_text = tag(content, "BALAMT")
     return rows, _parse_money(balance_text) if balance_text else None
+
+
+def _parse_pdf_text(content: str) -> list[dict[str, str]]:
+    date_pattern = re.compile(r"^\s*(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4})\s+(.+?)\s*$")
+    amount_pattern = re.compile(
+        r"(?<![\w.])(?P<amount>\(\s*\$?\s*\d[\d,]*(?:\.\d{1,2})?\s*\)"
+        r"|[+-]\s*\$?\s*\d[\d,]*(?:\.\d{1,2})?|\$\s*\d[\d,]*(?:\.\d{1,2})?"
+        r"|\d[\d,]*\.\d{1,2})(?![\w.])"
+    )
+    rows = []
+    for line in content.splitlines():
+        match = date_pattern.match(line)
+        if not match:
+            continue
+        description_and_amount = match.group(2)
+        amounts = list(amount_pattern.finditer(description_and_amount))
+        signed = [
+            item for item in amounts
+            if item.group("amount").lstrip().startswith(("+", "-", "("))
+        ]
+        if amounts and len(signed) != 1:
+            raise ValueError(
+                "A PDF transaction row has an unsigned or ambiguous amount. "
+                "Use a PDF with explicitly signed transaction amounts, or import a CSV/OFX/QFX file."
+            )
+        if len(signed) != 1:
+            continue
+        amount_match = signed[0]
+        merchant = description_and_amount[:amount_match.start()].strip(" \t-|")
+        if not merchant:
+            continue
+        amount_text = amount_match.group("amount").replace("$", "").replace(" ", "")
+        rows.append({
+            "date": match.group(1),
+            "amount": amount_text,
+            "merchant": merchant,
+        })
+    if not rows:
+        raise ValueError(
+            "No supported transactions were found. Use a text-based PDF with one transaction per line "
+            "and explicitly signed amounts, or import a CSV/OFX/QFX file."
+        )
+    return rows
+
+
+def _parse_pdf(content: bytes, password: str = "") -> list[dict[str, str]]:
+    try:
+        reader = PdfReader(io.BytesIO(content), strict=False)
+    except (PdfReadError, OSError, ValueError) as exc:
+        raise ValueError("This file is not a readable PDF.") from exc
+    if reader.is_encrypted:
+        try:
+            if not reader.decrypt(password):
+                if password:
+                    raise ValueError("The PDF password is incorrect.")
+                raise ValueError(
+                    "Ledgerline could not unlock this PDF with a blank password. "
+                    "Enter its PDF password in the import form."
+                )
+        except NotImplementedError as exc:
+            raise ValueError("This PDF uses an unsupported encryption method.") from exc
+    if len(reader.pages) > 500:
+        raise ValueError("PDF imports are limited to 500 pages.")
+    try:
+        text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    except (PdfReadError, OSError, ValueError) as exc:
+        raise ValueError("Text could not be extracted from this PDF.") from exc
+    if not text.strip():
+        raise ValueError("This PDF has no selectable text. Scanned PDFs are not supported.")
+    return _parse_pdf_text(text)
 
 
 def _transactions(connection: Any, start_date: str | None = None) -> list[dict[str, Any]]:
@@ -653,6 +734,176 @@ def _parse_market_history(ticker: str) -> tuple[list[dict[str, Any]], str]:
     return history, retrieved
 
 
+def _portfolio_review(
+    holdings: list[dict[str, Any]],
+    histories: dict[str, list[dict[str, Any]]],
+    failures: dict[str, str],
+) -> dict[str, Any]:
+    reviewed = []
+    total_market_value = 0.0
+    known_basis_market_value = 0.0
+    known_gain_loss = 0.0
+    known_fee_market_value = 0.0
+    annual_fee_estimate = 0.0
+    asset_values: dict[str, float] = {}
+    data_dates = []
+    priced_holdings = []
+
+    for holding in holdings:
+        ticker = holding["ticker"]
+        history = histories.get(ticker)
+        if not history:
+            reviewed.append({
+                "ticker": ticker, "quantity": holding["quantity"],
+                "cost_basis": holding["cost_basis"], "expense_ratio": holding["expense_ratio"],
+                "asset_class": ASSET_CLASS_BY_TICKER.get(ticker, "Unclassified"),
+                "price": None, "price_as_of": None, "market_value": None, "weight": None,
+                "unrealized_gain_loss": None, "unrealized_return": None,
+                "annual_fee_estimate": None, "historical": None,
+                "price_status": failures.get(ticker, "Price data unavailable."),
+            })
+            continue
+
+        latest = history[-1]
+        market_value = holding["quantity"] * latest["close"]
+        if not math.isfinite(market_value):
+            reviewed.append({
+                "ticker": ticker, "quantity": holding["quantity"],
+                "cost_basis": holding["cost_basis"], "expense_ratio": holding["expense_ratio"],
+                "asset_class": ASSET_CLASS_BY_TICKER.get(ticker, "Unclassified"),
+                "price": latest["close"], "price_as_of": latest["date"],
+                "market_value": None, "weight": None,
+                "unrealized_gain_loss": None, "unrealized_return": None,
+                "annual_fee_estimate": None, "historical": None,
+                "price_status": "Calculated market value is outside the supported range.",
+            })
+            continue
+
+        basis = holding["cost_basis"]
+        gain_loss = market_value - basis if basis > 0 and holding["quantity"] > 0 else None
+        expense_ratio = holding["expense_ratio"]
+        annual_fee = market_value * expense_ratio if expense_ratio is not None else None
+        prices = [point["close"] for point in history]
+        metrics = historical_metrics(prices) if len(prices) >= 2 else None
+        is_stale = (date.today() - date.fromisoformat(latest["date"])).days > 14
+        reviewed.append({
+            "ticker": ticker, "quantity": holding["quantity"],
+            "cost_basis": basis, "expense_ratio": expense_ratio,
+            "asset_class": ASSET_CLASS_BY_TICKER.get(ticker, "Unclassified"),
+            "price": latest["close"], "price_as_of": latest["date"],
+            "market_value": round(market_value, 2), "weight": None,
+            "unrealized_gain_loss": round(gain_loss, 2) if gain_loss is not None else None,
+            "unrealized_return": gain_loss / basis if gain_loss is not None and basis > 0 else None,
+            "annual_fee_estimate": round(annual_fee, 2) if annual_fee is not None else None,
+            "historical": metrics, "price_status": "stale" if is_stale else "available",
+        })
+        total_market_value += market_value
+        data_dates.append(latest["date"])
+        priced_holdings.append((holding, history))
+        asset_class = ASSET_CLASS_BY_TICKER.get(ticker, "Unclassified")
+        asset_values[asset_class] = asset_values.get(asset_class, 0.0) + market_value
+        if basis > 0 and holding["quantity"] > 0:
+            known_basis_market_value += market_value
+            known_gain_loss += gain_loss
+        if annual_fee is not None:
+            known_fee_market_value += market_value
+            annual_fee_estimate += annual_fee
+
+    for holding in reviewed:
+        if holding["market_value"] is not None and total_market_value > 0:
+            holding["weight"] = holding["market_value"] / total_market_value
+    priced = sorted(
+        (holding["market_value"] for holding in reviewed if holding["market_value"] is not None),
+        reverse=True,
+    )
+    correlations = []
+    for index, (left, left_history) in enumerate(priced_holdings):
+        left_prices = {point["date"]: point["close"] for point in left_history}
+        for right, right_history in priced_holdings[index + 1:]:
+            right_prices = {point["date"]: point["close"] for point in right_history}
+            common_dates = sorted(left_prices.keys() & right_prices.keys())
+            value = (
+                correlation(
+                    [left_prices[day] for day in common_dates],
+                    [right_prices[day] for day in common_dates],
+                )
+                if len(common_dates) >= 3 else None
+            )
+            correlations.append({
+                "left": left["ticker"], "right": right["ticker"],
+                "correlation": value, "observations": max(0, len(common_dates) - 1),
+            })
+
+    portfolio_history = None
+    if priced_holdings:
+        histories_by_ticker = {
+            holding["ticker"]: {point["date"]: point["close"] for point in history}
+            for holding, history in priced_holdings
+        }
+        common_dates = set.intersection(*(set(prices) for prices in histories_by_ticker.values()))
+        ordered_dates = sorted(common_dates)
+        if len(ordered_dates) >= 3:
+            values = [
+                sum(
+                    holding["quantity"] * histories_by_ticker[holding["ticker"]][day]
+                    for holding, _ in priced_holdings
+                )
+                for day in ordered_dates
+            ]
+            if all(value > 0 and math.isfinite(value) for value in values):
+                portfolio_history = {
+                    "metrics": historical_metrics(values),
+                    "start_date": ordered_dates[0],
+                    "end_date": ordered_dates[-1],
+                    "observations": len(ordered_dates),
+                    "holdings_used": len(priced_holdings),
+                }
+
+    holding_count = len(holdings)
+    priced_count = len(priced)
+    return {
+        "source": "Delayed daily prices from Stooq, with Yahoo fallback",
+        "reviewed_at": now_iso(),
+        "data_as_of": max(data_dates, default=None),
+        "holding_count": holding_count,
+        "priced_count": priced_count,
+        "price_coverage": priced_count / holding_count if holding_count else None,
+        "market_value": round(total_market_value, 2),
+        "largest_position_weight": priced[0] / total_market_value if priced and total_market_value > 0 else None,
+        "top_five_concentration": sum(priced[:5]) / total_market_value if priced and total_market_value > 0 else None,
+        "known_unrealized_gain_loss": round(known_gain_loss, 2),
+        "cost_basis_coverage": known_basis_market_value / total_market_value if total_market_value > 0 else None,
+        "known_annual_fee_estimate": round(annual_fee_estimate, 2),
+        "fee_coverage": known_fee_market_value / total_market_value if total_market_value > 0 else None,
+        "weighted_expense_ratio": (
+            annual_fee_estimate / known_fee_market_value if known_fee_market_value > 0 else None
+        ),
+        "portfolio_history": portfolio_history,
+        "correlations": correlations,
+        "asset_mix": [
+            {
+                "asset_class": asset_class,
+                "market_value": round(value, 2),
+                "weight": value / total_market_value if total_market_value > 0 else None,
+            }
+            for asset_class, value in sorted(asset_values.items(), key=lambda item: item[1], reverse=True)
+        ],
+        "holdings": sorted(
+            reviewed,
+            key=lambda item: item["market_value"] if item["market_value"] is not None else -1,
+            reverse=True,
+        ),
+        "limitations": [
+            "Prices are delayed; holdings may have different price dates. Unpriced positions are excluded from value and concentration totals.",
+            "Gain/loss is shown only for holdings with an entered cost basis. It is not a tax calculation and excludes unrecorded cash flows and adjustments.",
+            "Annual fee estimates use only entered expense ratios; fee coverage shows how much of the priced portfolio has fee data.",
+            "Asset-type groups are approximate labels based on ticker symbols, not fund look-through. ETF overlap, sectors, and underlying security exposure are not measured.",
+            "Historical metrics describe each holding, not your actual account-level performance. Past performance does not predict future results.",
+            "This educational review is not investment advice or a recommendation.",
+        ],
+    }
+
+
 def clear_local_data(connection: Any) -> dict[str, Any]:
     connection.execute("PRAGMA secure_delete = ON")
     for table in (
@@ -702,13 +953,13 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
             try:
                 with connect() as connection:
                     consent = connection.execute(
-                        "SELECT 1 FROM consent WHERE scope = 'local_data_and_market_lookup' AND revoked_at IS NULL"
+                        "SELECT version FROM consent WHERE scope = 'local_data_and_market_lookup' AND revoked_at IS NULL"
                     ).fetchone()
             except sqlite3.Error:
                 self._json({"detail": "Local storage is unavailable."}, 500)
                 return False
-            if consent is None:
-                self._json({"detail": "Review and accept the local data consent notice to use this feature."}, 403)
+            if consent is None or consent["version"] != CONSENT_VERSION:
+                self._json({"detail": "Review and accept the updated local data consent notice to use this feature."}, 403)
                 return False
         return True
 
@@ -904,6 +1155,12 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/import":
                 self._import_file()
+            elif path == "/api/portfolio/review":
+                with connect() as connection:
+                    holdings = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")]
+                if not holdings:
+                    raise RequestError(409, "Add at least one holding before reviewing your portfolio.")
+                self._review_portfolio(holdings)
             elif re.fullmatch(r"/api/scenarios/[^/]+/replay", path):
                 scenario_id = unquote(path.split("/")[-2])
                 with connect() as connection:
@@ -918,13 +1175,16 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                 if body.get("accepted") is not True:
                     raise RequestError(400, "Consent must be explicitly accepted.")
                 version = str(body.get("version", ""))
-                if version != "1.0":
+                if version != CONSENT_VERSION:
                     raise RequestError(400, "Unsupported consent version.")
                 with connect() as connection:
                     connection.execute(
                         "INSERT INTO consent (scope, version, granted_at, revoked_at, purpose) VALUES (?, ?, ?, NULL, ?) "
                         "ON CONFLICT(scope) DO UPDATE SET version = excluded.version, granted_at = excluded.granted_at, revoked_at = NULL, purpose = excluded.purpose",
-                        ("local_data_and_market_lookup", version, now_iso(), "Local storage of imported finances and optional ticker-only delayed market data lookup"),
+                        (
+                            "local_data_and_market_lookup", version, now_iso(),
+                            "Local financial storage; explicit ticker research and portfolio reviews may send requested or held ticker symbols to public delayed-price providers. No quantities or account data are sent.",
+                        ),
                     )
                     _audit(connection, "grant_consent", "local_data_and_market_lookup")
                     result = _row_dict(connection.execute("SELECT * FROM consent WHERE scope = 'local_data_and_market_lookup'").fetchone())
@@ -1081,7 +1341,7 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
     def _import_file(self) -> None:
         content_type = self.headers.get("Content-Type", "")
         if not content_type.casefold().startswith("multipart/form-data"):
-            raise RequestError(400, "Upload a CSV, OFX, or QFX statement file.")
+            raise RequestError(400, "Upload a PDF, CSV, OFX, or QFX statement file.")
         body = self._body()
         message = BytesParser(policy=policy.default).parsebytes(
             b"MIME-Version: 1.0\r\nContent-Type: " + content_type.encode() + b"\r\n\r\n" + body
@@ -1089,18 +1349,39 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         uploaded = next((part for part in message.iter_parts() if part.get_filename()), None)
         if uploaded is None:
             raise RequestError(400, "Choose a statement file.")
+
+        def form_value(name: str, default: str) -> str:
+            for part in message.iter_parts():
+                if part.get_param("name", header="content-disposition") == name:
+                    value = part.get_payload(decode=True) or b""
+                    return value.decode(part.get_content_charset() or "utf-8", errors="replace").strip()
+            return default
+
+        pdf_account_name = form_value("pdf_account_name", "")
+        pdf_account_type = form_value("pdf_account_type", "cash")
+        pdf_password = form_value("pdf_password", "")
         raw = uploaded.get_payload(decode=True) or b""
         if len(raw) > MAX_UPLOAD:
             raise RequestError(413, "Import files must be 10 MB or smaller.")
         filename = Path(uploaded.get_filename()).name
-        content = raw.decode("utf-8-sig", errors="replace")
         try:
-            if filename.casefold().endswith((".ofx", ".qfx")):
+            if filename.casefold().endswith(".pdf"):
+                rows, statement_balance = _parse_pdf(raw, pdf_password), None
+                if pdf_account_name and len(pdf_account_name) > 100:
+                    raise ValueError("PDF account name must be 100 characters or fewer.")
+                if pdf_account_type not in {"cash", "investment", "debt"}:
+                    raise ValueError("Choose a supported account type for the PDF.")
+                for row in rows:
+                    row["account"] = pdf_account_name or "Imported account"
+                    row["account_type"] = pdf_account_type
+            elif filename.casefold().endswith((".ofx", ".qfx")):
+                content = raw.decode("utf-8-sig", errors="replace")
                 rows, statement_balance = _parse_ofx(content)
-            elif filename.casefold().endswith(".csv") or "," in (content.splitlines() or [""])[0]:
+            elif filename.casefold().endswith(".csv"):
+                content = raw.decode("utf-8-sig", errors="replace")
                 rows, statement_balance = _parse_csv(content), None
             else:
-                raise ValueError("Choose a CSV, OFX, or QFX transaction export.")
+                raise ValueError("Choose a PDF, CSV, OFX, or QFX transaction export.")
             if len(rows) > 50_000:
                 raise ValueError("A single import is limited to 50,000 transactions.")
             imported = 0
@@ -1370,6 +1651,19 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
             _audit(connection, "save_holding", ticker)
             result = _row_dict(connection.execute("SELECT * FROM holdings WHERE ticker = ?", (ticker,)).fetchone())
         self._json(result)
+
+    def _review_portfolio(self, holdings: list[dict[str, Any]]) -> None:
+        histories = {}
+        failures = {}
+        for holding in holdings:
+            ticker = holding["ticker"]
+            try:
+                history, _ = _parse_market_history(ticker)
+            except RequestError as exc:
+                failures[ticker] = str(exc)
+            else:
+                histories[ticker] = history
+        self._json(_portfolio_review(holdings, histories, failures))
 
     def _research(self, ticker: str, horizon: int, amount: float) -> None:
         if not math.isfinite(amount) or amount < 0 or amount > 10_000_000:

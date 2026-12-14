@@ -1,22 +1,58 @@
 from __future__ import annotations
 
 import os
+import io
+import json
 import stat
 import tempfile
+import threading
 import unittest
 from datetime import date, timedelta
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from ledgerline import db
 from ledgerline.quant import bootstrap_ranges, correlation, historical_metrics, max_drawdown, returns_from_prices
 from ledgerline.server import (
+    LedgerlineHandler,
     _date_string,
     _debt_payoff_result,
     _parse_csv,
+    _parse_pdf,
+    _parse_pdf_text,
+    _portfolio_review,
     _store_transaction,
     _summary,
     clear_local_data,
 )
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+
+def _pdf_with_text(text: str, password: str | None = None) -> bytes:
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612, height=792)
+    font = DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"),
+        NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+    })
+    font_ref = writer._add_object(font)
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+    })
+    stream = DecodedStreamObject()
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream.set_data(f"BT /F1 12 Tf 50 700 Td ({escaped}) Tj ET".encode())
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    if password is not None:
+        writer.encrypt(user_password=password, algorithm="AES-256")
+    output = io.BytesIO()
+    writer.write(output)
+    return output.getvalue()
 
 
 class QuantTests(unittest.TestCase):
@@ -68,6 +104,89 @@ class ImportFormatTests(unittest.TestCase):
         self.assertEqual(rows[0]["merchant"], "Coffee")
         self.assertEqual(rows[0]["amount"], "-4.50")
         self.assertEqual(rows[0]["account"], "Checking")
+
+    def test_pdf_extracts_signed_rows_and_ignores_trailing_balance(self) -> None:
+        rows = _parse_pdf(_pdf_with_text(
+            "01/15/2025 Grocery Market -12.34 1,234.56\n"
+            "2025-01-16 PAYROLL +2,000.00 3,234.56"
+        ))
+        self.assertEqual(
+            rows,
+            [
+                {"date": "01/15/2025", "amount": "-12.34", "merchant": "Grocery Market"},
+                {"date": "2025-01-16", "amount": "+2,000.00", "merchant": "PAYROLL"},
+            ],
+        )
+
+    def test_pdf_rejects_unsigned_and_textless_documents(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unsigned or ambiguous"):
+            _parse_pdf_text("01/15/2025 Grocery Market 12.34")
+        with self.assertRaisesRegex(ValueError, "no selectable text"):
+            _parse_pdf(_pdf_with_text(""))
+        with self.assertRaisesRegex(ValueError, "not a readable PDF"):
+            _parse_pdf(b"not a PDF")
+
+    def test_pdf_password_is_required_validated_and_used_without_persisting(self) -> None:
+        encrypted = _pdf_with_text("01/15/2025 Grocery Market -12.34", "local-test-password")
+        with self.assertRaisesRegex(ValueError, "Enter its PDF password"):
+            _parse_pdf(encrypted)
+        with self.assertRaisesRegex(ValueError, "password is incorrect"):
+            _parse_pdf(encrypted, "wrong-password")
+        rows = _parse_pdf(encrypted, "local-test-password")
+        self.assertEqual(rows[0]["merchant"], "Grocery Market")
+
+    def test_pdf_with_blank_password_opens_without_prompt(self) -> None:
+        encrypted = _pdf_with_text("01/15/2025 Grocery Market -12.34", "")
+        rows = _parse_pdf(encrypted)
+        self.assertEqual(rows[0]["merchant"], "Grocery Market")
+
+
+class PortfolioReviewTests(unittest.TestCase):
+    def test_review_reports_coverage_and_keeps_unpriced_holdings_out_of_totals(self) -> None:
+        holdings = [
+            {"ticker": "BND", "quantity": 2, "cost_basis": 20, "expense_ratio": 0.0003},
+            {"ticker": "VTI", "quantity": 1, "cost_basis": 0, "expense_ratio": None},
+            {"ticker": "VXUS", "quantity": 1, "cost_basis": 100, "expense_ratio": 0.0007},
+        ]
+        histories = {
+            "BND": [
+                {"date": "2024-01-01", "close": 10},
+                {"date": "2024-01-02", "close": 11},
+                {"date": "2024-01-03", "close": 12},
+            ],
+            "VTI": [
+                {"date": "2024-01-01", "close": 20},
+                {"date": "2024-01-02", "close": 21},
+                {"date": "2024-01-03", "close": 22},
+            ],
+        }
+
+        report = _portfolio_review(holdings, histories, {"VXUS": "No delayed price history was found."})
+        by_ticker = {holding["ticker"]: holding for holding in report["holdings"]}
+
+        self.assertEqual(report["market_value"], 46)
+        self.assertEqual(report["priced_count"], 2)
+        self.assertAlmostEqual(report["price_coverage"], 2 / 3)
+        self.assertEqual(by_ticker["BND"]["market_value"], 24)
+        self.assertEqual(by_ticker["BND"]["unrealized_gain_loss"], 4)
+        self.assertEqual(by_ticker["BND"]["annual_fee_estimate"], 0.01)
+        self.assertAlmostEqual(by_ticker["BND"]["weight"], 24 / 46)
+        self.assertIsNone(by_ticker["VXUS"]["market_value"])
+        self.assertIsNone(by_ticker["VXUS"]["weight"])
+        self.assertIsNone(by_ticker["VTI"]["unrealized_gain_loss"])
+        self.assertAlmostEqual(report["cost_basis_coverage"], 24 / 46)
+        self.assertAlmostEqual(report["fee_coverage"], 24 / 46)
+        self.assertEqual(report["asset_mix"][0]["asset_class"], "U.S. bonds")
+        self.assertIsNotNone(report["portfolio_history"])
+        self.assertEqual(len(report["correlations"]), 1)
+
+        zero_quantity = _portfolio_review(
+            [{"ticker": "BND", "quantity": 0, "cost_basis": 20, "expense_ratio": None}],
+            {"BND": histories["BND"]},
+            {},
+        )
+        self.assertIsNone(zero_quantity["portfolio_history"])
+        self.assertIsNone(zero_quantity["holdings"][0]["unrealized_gain_loss"])
 
 
 class LocalServiceTests(unittest.TestCase):
@@ -137,6 +256,114 @@ class LocalServiceTests(unittest.TestCase):
             debt_balance = connection.execute("SELECT balance FROM accounts WHERE name = 'Card'").fetchone()[0]
             self.assertEqual(debt_balance, 250)
             self.assertEqual(_summary(connection)["net_worth"], -250)
+
+    def test_old_consent_requires_accepting_updated_disclosure(self) -> None:
+        with db.connect() as connection:
+            connection.execute(
+                "INSERT INTO consent (scope, version, granted_at, purpose) VALUES (?, ?, ?, ?)",
+                ("local_data_and_market_lookup", "1.0", "2024-01-01", "Old ticker-only disclosure"),
+            )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), LedgerlineHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(HTTPError) as raised:
+                urlopen(f"http://127.0.0.1:{server.server_port}/api/holdings")
+            self.assertEqual(raised.exception.code, 403)
+            self.assertIn("updated local data consent", json.load(raised.exception)["detail"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_pdf_import_creates_selected_local_account(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), LedgerlineHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            request = Request(
+                f"{base_url}/api/consent",
+                data=json.dumps({"accepted": True, "version": "1.1"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(request) as response:
+                self.assertEqual(response.status, 200)
+
+            boundary = "ledgerline-test-boundary"
+            body = b"".join([
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"pdf_account_name\"\r\n\r\nCard account\r\n".encode(),
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"pdf_account_type\"\r\n\r\ndebt\r\n".encode(),
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"pdf_password\"\r\n\r\nlocal-test-password\r\n".encode(),
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"statement.pdf\"\r\nContent-Type: application/pdf\r\n\r\n".encode(),
+                _pdf_with_text("01/15/2025 GROCERY MARKET -12.34", "local-test-password"),
+                f"\r\n--{boundary}--\r\n".encode(),
+            ])
+            request = Request(
+                f"{base_url}/api/import",
+                data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urlopen(request) as response:
+                result = json.load(response)
+            self.assertEqual(result["imported"], 1)
+            with db.connect() as connection:
+                account = connection.execute("SELECT name, kind, balance FROM accounts").fetchone()
+                self.assertEqual(tuple(account), ("Card account", "debt", 12.34))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_portfolio_review_endpoint_uses_saved_tickers_after_consent(self) -> None:
+        with db.connect() as connection:
+            connection.executemany(
+                "INSERT INTO holdings (ticker, quantity, cost_basis, expense_ratio, updated_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    ("BND", 2, 20, 0.0003, date.today().isoformat()),
+                    ("VTI", 1, 0, None, date.today().isoformat()),
+                ],
+            )
+        history_by_ticker = {
+            ticker: [
+                {"date": f"2024-01-0{day}", "close": close}
+                for day, close in enumerate(prices, start=1)
+            ]
+            for ticker, prices in {"BND": [10, 11, 12], "VTI": [20, 21, 22]}.items()
+        }
+        server = ThreadingHTTPServer(("127.0.0.1", 0), LedgerlineHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            consent_request = Request(
+                f"{base_url}/api/consent",
+                data=json.dumps({"accepted": True, "version": "1.1"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(consent_request) as response:
+                self.assertEqual(response.status, 200)
+
+            with patch(
+                "ledgerline.server._parse_market_history",
+                side_effect=lambda ticker: (history_by_ticker[ticker], "test"),
+            ) as market_history:
+                request = Request(f"{base_url}/api/portfolio/review", data=b"", method="POST")
+                with urlopen(request) as response:
+                    report = json.load(response)
+            self.assertEqual(report["priced_count"], 2)
+            self.assertEqual(report["holding_count"], 2)
+            self.assertEqual(
+                {call.args[0] for call in market_history.call_args_list},
+                {"BND", "VTI"},
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
 
 
 if __name__ == "__main__":
