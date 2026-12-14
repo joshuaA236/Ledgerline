@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from ledgerline.db import APP_DIR, connect, initialize
@@ -595,14 +595,17 @@ def _store_transaction(
 def _parse_market_history(ticker: str) -> tuple[list[dict[str, Any]], str]:
     if not re.fullmatch(r"[A-Z0-9.^-]{1,12}", ticker):
         raise RequestError(400, "Enter a valid US ticker symbol.")
+
     symbol = ticker.lower() if ticker.endswith(".us") else f"{ticker.lower()}.us"
     request = Request(f"https://stooq.com/q/d/l/?s={symbol}&i=d", headers={"User-Agent": "Ledgerline-local/1.0"})
     try:
         with urlopen(request, timeout=8) as response:
             content = response.read(2_000_000).decode("utf-8", errors="replace")
             retrieved = response.headers.get("Date") or now_iso()
-    except (TimeoutError, URLError, OSError) as exc:
-        raise RequestError(502, "Delayed market data could not be reached. Try again later.") from exc
+    except (TimeoutError, URLError, OSError):
+        content = ""
+        retrieved = now_iso()
+
     history = []
     for row in csv.DictReader(io.StringIO(content)):
         try:
@@ -612,6 +615,38 @@ def _parse_market_history(ticker: str) -> tuple[list[dict[str, Any]], str]:
             continue
         if closing > 0 and math.isfinite(closing):
             history.append({"date": day.isoformat(), "close": closing})
+
+    if len(history) >= 2:
+        history.sort(key=lambda point: point["date"])
+        return history, retrieved
+
+    # Stooq may reject automated requests with a browser-verification page.
+    # Use Yahoo's public chart endpoint as a fallback for delayed daily closes.
+    yahoo_symbol = ticker[:-3] if ticker.upper().endswith(".US") else ticker
+    yahoo_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(yahoo_symbol, safe='.^-')}?range=10y&interval=1d&events=history"
+    fallback_request = Request(yahoo_url, headers={"User-Agent": "Mozilla/5.0 Ledgerline-local/1.0"})
+    try:
+        with urlopen(fallback_request, timeout=8) as response:
+            payload = json.loads(response.read(5_000_000).decode("utf-8", errors="replace"))
+            retrieved = response.headers.get("Date") or now_iso()
+        result = payload.get("chart", {}).get("result") or []
+        if not result:
+            raise ValueError("Yahoo returned no chart result")
+        chart = result[0]
+        timestamps = chart.get("timestamp") or []
+        closes = (chart.get("indicators", {}).get("quote") or [{}])[0].get("close") or []
+        history = []
+        for timestamp, closing in zip(timestamps, closes):
+            try:
+                closing = float(closing)
+                day = datetime.fromtimestamp(timestamp, tz=timezone.utc).date()
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if closing > 0 and math.isfinite(closing):
+                history.append({"date": day.isoformat(), "close": closing})
+    except (TimeoutError, URLError, OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        history = []
+
     history.sort(key=lambda point: point["date"])
     if len(history) < 2:
         raise RequestError(404, f"No delayed price history was found for {ticker}.")
@@ -1377,7 +1412,7 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                 if holding_ticker != ticker
             }
         report = {
-            "ticker": ticker, "source": "Stooq delayed historical daily prices",
+            "ticker": ticker, "source": "Public delayed historical daily prices",
             "data_as_of": history[-1]["date"], "retrieved_at": retrieved, "model_version": QUANT_MODEL_VERSION,
             "data_stale": (date.today() - date.fromisoformat(history[-1]["date"])).days > 14,
             "proposed_amount": amount,
@@ -1406,7 +1441,7 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
             "holdings_snapshot": [{"ticker": item["ticker"], "quantity": item["quantity"], "expense_ratio": item["expense_ratio"]} for item in holdings],
         }
         assumptions = {
-            "market_source": "Stooq delayed daily prices",
+            "market_source": "Stooq with public fallback for delayed daily prices",
             "scenario_method": "Historical daily-return bootstrap with independent resampling",
             "scenario_percentiles": [5, 50, 95],
             "investment_advice": False,
