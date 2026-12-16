@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 from ledgerline import db
 from ledgerline.quant import bootstrap_ranges, correlation, historical_metrics, max_drawdown, portfolio_beta, returns_from_prices
 from ledgerline.server import (
+    CONSENT_VERSION,
     LedgerlineHandler,
     _aligned_prices,
     _date_string,
@@ -296,7 +297,7 @@ class LocalServiceTests(unittest.TestCase):
         try:
             request = Request(
                 f"{base_url}/api/consent",
-                data=json.dumps({"accepted": True, "version": "1.1"}).encode(),
+                data=json.dumps({"accepted": True, "version": CONSENT_VERSION}).encode(),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
@@ -352,7 +353,7 @@ class LocalServiceTests(unittest.TestCase):
         try:
             consent_request = Request(
                 f"{base_url}/api/consent",
-                data=json.dumps({"accepted": True, "version": "1.1"}).encode(),
+                data=json.dumps({"accepted": True, "version": CONSENT_VERSION}).encode(),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
@@ -478,7 +479,7 @@ class LocalServiceTests(unittest.TestCase):
             )
             connection.execute(
                 "INSERT INTO consent (scope, version, granted_at, purpose) VALUES (?, ?, ?, ?)",
-                ("local_data_and_market_lookup", "1.1", "2024-01-01", "Test"),
+                ("local_data_and_market_lookup", CONSENT_VERSION, "2024-01-01", "Test"),
             )
         dates = ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"]
         histories = {

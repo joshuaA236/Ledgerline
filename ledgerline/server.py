@@ -19,7 +19,10 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
+from ledgerline import invest_api
+from ledgerline.common import RequestError, now_iso
 from ledgerline.db import APP_DIR, connect, initialize
+from ledgerline.market import download_history
 from ledgerline.quant import QUANT_MODEL_VERSION, bootstrap_ranges, correlation, historical_metrics, portfolio_beta
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
@@ -33,7 +36,7 @@ CATEGORIES = [
     "Transfers", "Other",
 ]
 BUDGET_CATEGORIES = [category for category in CATEGORIES if category not in {"Income", "Transfers"}]
-CONSENT_VERSION = "1.1"
+CONSENT_VERSION = "1.2"
 ASSET_CLASS_BY_TICKER = {
     "BND": "U.S. bonds",
     "SCHD": "U.S. dividend equities",
@@ -54,16 +57,6 @@ CATEGORY_HINTS = {
     "entertainment": ("movie", "theater", "netflix", "spotify", "concert"),
 }
 MODEL_VERSION = "ledgerline-cashflow-1.1"
-
-
-class RequestError(Exception):
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
-        self.status = status
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _row_dict(row: Any) -> dict[str, Any]:
@@ -674,64 +667,7 @@ def _store_transaction(
 
 
 def _parse_market_history(ticker: str) -> tuple[list[dict[str, Any]], str]:
-    if not re.fullmatch(r"[A-Z0-9.^-]{1,12}", ticker):
-        raise RequestError(400, "Enter a valid US ticker symbol.")
-
-    symbol = ticker.lower() if ticker.endswith(".us") else f"{ticker.lower()}.us"
-    request = Request(f"https://stooq.com/q/d/l/?s={symbol}&i=d", headers={"User-Agent": "Ledgerline-local/1.0"})
-    try:
-        with urlopen(request, timeout=8) as response:
-            content = response.read(2_000_000).decode("utf-8", errors="replace")
-            retrieved = response.headers.get("Date") or now_iso()
-    except (TimeoutError, URLError, OSError):
-        content = ""
-        retrieved = now_iso()
-
-    history = []
-    for row in csv.DictReader(io.StringIO(content)):
-        try:
-            closing = float(row["Close"])
-            day = date.fromisoformat(row["Date"])
-        except (KeyError, ValueError):
-            continue
-        if closing > 0 and math.isfinite(closing):
-            history.append({"date": day.isoformat(), "close": closing})
-
-    if len(history) >= 2:
-        history.sort(key=lambda point: point["date"])
-        return history, retrieved
-
-    # Stooq may reject automated requests with a browser-verification page.
-    # Use Yahoo's public chart endpoint as a fallback for delayed daily closes.
-    yahoo_symbol = ticker[:-3] if ticker.upper().endswith(".US") else ticker
-    yahoo_url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(yahoo_symbol, safe='.^-')}?range=10y&interval=1d&events=history"
-    fallback_request = Request(yahoo_url, headers={"User-Agent": "Mozilla/5.0 Ledgerline-local/1.0"})
-    try:
-        with urlopen(fallback_request, timeout=8) as response:
-            payload = json.loads(response.read(5_000_000).decode("utf-8", errors="replace"))
-            retrieved = response.headers.get("Date") or now_iso()
-        result = payload.get("chart", {}).get("result") or []
-        if not result:
-            raise ValueError("Yahoo returned no chart result")
-        chart = result[0]
-        timestamps = chart.get("timestamp") or []
-        closes = (chart.get("indicators", {}).get("quote") or [{}])[0].get("close") or []
-        history = []
-        for timestamp, closing in zip(timestamps, closes):
-            try:
-                closing = float(closing)
-                day = datetime.fromtimestamp(timestamp, tz=timezone.utc).date()
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if closing > 0 and math.isfinite(closing):
-                history.append({"date": day.isoformat(), "close": closing})
-    except (TimeoutError, URLError, OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-        history = []
-
-    history.sort(key=lambda point: point["date"])
-    if len(history) < 2:
-        raise RequestError(404, f"No delayed price history was found for {ticker}.")
-    return history, retrieved
+    return download_history(ticker)
 
 
 def _aligned_prices(
@@ -987,8 +923,10 @@ def clear_local_data(connection: Any) -> dict[str, Any]:
     for table in (
         "transactions", "debts", "accounts", "category_rules", "budgets", "goals",
         "debt_comparisons", "portfolio_targets", "portfolio_snapshot", "holdings", "scenarios", "forecast_runs", "research_reports", "audit_events", "consent",
+        "investment_profile", "watchlist", "security_profiles", "fund_exposures", "analysis_runs", "price_cache", "price_meta",
     ):
         connection.execute(f"DELETE FROM {table}")
+    invest_api.reset_caches()
     connection.commit()
     connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return {
@@ -1081,8 +1019,13 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         allowed = {
             "index.html": "text/html; charset=utf-8",
             "app.js": "text/javascript; charset=utf-8",
+            "invest.js": "text/javascript; charset=utf-8",
+            "charts.js": "text/javascript; charset=utf-8",
             "styles.css": "text/css; charset=utf-8",
+            "charts.css": "text/css; charset=utf-8",
             "template.csv": "text/csv; charset=utf-8",
+            "fundamentals_template.csv": "text/csv; charset=utf-8",
+            "exposures_template.csv": "text/csv; charset=utf-8",
         }
         if filename not in allowed:
             raise RequestError(404, "Not found.")
@@ -1114,8 +1057,12 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
             if path == "/":
                 self._send_static("index.html")
                 return
-            if path in {"/app.js", "/styles.css", "/template.csv"}:
+            if path in {"/app.js", "/styles.css", "/template.csv", "/charts.js", "/charts.css", "/invest.js",
+                        "/fundamentals_template.csv", "/exposures_template.csv"}:
                 self._send_static(path[1:])
+                return
+            if path.startswith("/api/invest/"):
+                self._json(invest_api.dispatch("GET", path, query, {}))
                 return
             if path == "/api/health":
                 self._json({"status": "ok", "storage": "local"})
@@ -1236,6 +1183,8 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/import":
                 self._import_file()
+            elif path.startswith("/api/invest/"):
+                self._json(invest_api.dispatch("POST", path, {}, self._json_body()))
             elif path == "/api/portfolio/review":
                 with connect() as connection:
                     holdings = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")]
@@ -1264,7 +1213,7 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                         "ON CONFLICT(scope) DO UPDATE SET version = excluded.version, granted_at = excluded.granted_at, revoked_at = NULL, purpose = excluded.purpose",
                         (
                             "local_data_and_market_lookup", version, now_iso(),
-                            "Local financial storage; explicit ticker research and portfolio reviews may send requested or held ticker symbols to public delayed-price providers. No quantities or account data are sent.",
+                            "Local financial storage; explicit ticker research, portfolio reviews, and market-data refreshes may send requested, held, watchlist, or built-in discovery ticker symbols to public delayed-price providers. No quantities or account data are sent.",
                         ),
                     )
                     _audit(connection, "grant_consent", "local_data_and_market_lookup")
@@ -1289,7 +1238,9 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         path, _ = self._route()
         try:
             body = self._json_body()
-            if path == "/api/budgets":
+            if path.startswith("/api/invest/"):
+                self._json(invest_api.dispatch("PUT", path, {}, body))
+            elif path == "/api/budgets":
                 category = str(body.get("category", "")).strip()
                 limit = self._number(body.get("monthly_limit"), "Monthly limit", maximum=10_000_000)
                 if category not in BUDGET_CATEGORIES or limit < 0:
@@ -1379,6 +1330,9 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
             return
         path, _ = self._route()
         try:
+            if path.startswith("/api/invest/"):
+                self._json(invest_api.dispatch("DELETE", path, {}, {}))
+                return
             match = re.fullmatch(r"/api/(goals|holdings)/([^/]+)", path)
             if match:
                 kind, identifier = match.group(1), unquote(match.group(2))
@@ -1882,6 +1836,7 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         tables = [
             "accounts", "transactions", "category_rules", "budgets", "goals", "debts",
             "debt_comparisons", "holdings", "portfolio_targets", "portfolio_snapshot", "scenarios", "forecast_runs", "research_reports", "audit_events", "consent",
+            "investment_profile", "watchlist", "security_profiles", "fund_exposures", "analysis_runs", "price_meta",
         ]
         with connect() as connection:
             output: dict[str, Any] = {"exported_at": now_iso(), "format_version": 1}

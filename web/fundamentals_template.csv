@@ -1,0 +1,2 @@
+ticker,name,asset_type,asset_class,sector,industry,country,market_cap,pe_ratio,forward_pe,price_to_book,dividend_yield,revenue_growth,earnings_growth,profit_margin,debt_to_equity,return_on_equity,as_of,source
+EXAMPLE,Example Corp,stock,us_equity,Technology,Software,US,250B,28.5,24.1,6.2,0.8%,9%,12%,22%,0.45,18%,2026-01-31,Company filings

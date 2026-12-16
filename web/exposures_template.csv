@@ -1,0 +1,5 @@
+fund,dimension,name,weight,as_of,source
+EXAMPLEETF,sector,Technology,30%,2026-01-31,Fund fact sheet
+EXAMPLEETF,sector,Financials,13%,2026-01-31,Fund fact sheet
+EXAMPLEETF,country,United States,98%,2026-01-31,Fund fact sheet
+EXAMPLEETF,holding,Example Corp,6.5%,2026-01-31,Fund fact sheet

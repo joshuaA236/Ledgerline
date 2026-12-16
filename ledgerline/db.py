@@ -84,6 +84,75 @@ CREATE TABLE IF NOT EXISTS portfolio_snapshot (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     report_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS price_cache (
+    ticker TEXT NOT NULL,
+    date TEXT NOT NULL,
+    open REAL,
+    high REAL,
+    low REAL,
+    close REAL NOT NULL,
+    adj_close REAL NOT NULL,
+    volume REAL,
+    PRIMARY KEY (ticker, date)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS price_meta (
+    ticker TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    fetched_at TEXT NOT NULL,
+    first_date TEXT,
+    last_date TEXT,
+    observations INTEGER,
+    error TEXT
+);
+CREATE TABLE IF NOT EXISTS investment_profile (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    profile_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS watchlist (
+    ticker TEXT PRIMARY KEY,
+    added_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS security_profiles (
+    ticker TEXT PRIMARY KEY,
+    name TEXT,
+    asset_type TEXT,
+    asset_class TEXT,
+    sector TEXT,
+    industry TEXT,
+    country TEXT,
+    market_cap REAL,
+    pe_ratio REAL,
+    forward_pe REAL,
+    price_to_book REAL,
+    dividend_yield REAL,
+    revenue_growth REAL,
+    earnings_growth REAL,
+    profit_margin REAL,
+    debt_to_equity REAL,
+    return_on_equity REAL,
+    as_of TEXT,
+    source TEXT
+);
+CREATE TABLE IF NOT EXISTS fund_exposures (
+    fund TEXT NOT NULL,
+    dimension TEXT NOT NULL CHECK(dimension IN ('sector', 'country', 'holding')),
+    name TEXT NOT NULL,
+    weight REAL NOT NULL CHECK(weight >= 0 AND weight <= 1),
+    as_of TEXT,
+    source TEXT,
+    PRIMARY KEY (fund, dimension, name)
+);
+CREATE TABLE IF NOT EXISTS analysis_runs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    inputs_hash TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    data_as_of TEXT,
+    outputs_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS analysis_runs_hash_idx ON analysis_runs(kind, inputs_hash);
 CREATE TABLE IF NOT EXISTS scenarios (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
