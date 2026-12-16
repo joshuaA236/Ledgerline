@@ -6,7 +6,7 @@ import random
 from statistics import mean, pstdev
 from typing import Sequence
 
-QUANT_MODEL_VERSION = "ledgerline-quant-1.0"
+QUANT_MODEL_VERSION = "ledgerline-quant-1.1"
 
 
 def returns_from_prices(prices: Sequence[float]) -> list[float]:

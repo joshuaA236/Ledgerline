@@ -15,15 +15,17 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from ledgerline import db
-from ledgerline.quant import bootstrap_ranges, correlation, historical_metrics, max_drawdown, returns_from_prices
+from ledgerline.quant import bootstrap_ranges, correlation, historical_metrics, max_drawdown, portfolio_beta, returns_from_prices
 from ledgerline.server import (
     LedgerlineHandler,
+    _aligned_prices,
     _date_string,
     _debt_payoff_result,
     _parse_csv,
     _parse_pdf,
     _parse_pdf_text,
     _portfolio_review,
+    _portfolio_dashboard,
     _store_transaction,
     _summary,
     clear_local_data,
@@ -56,6 +58,16 @@ def _pdf_with_text(text: str, password: str | None = None) -> bytes:
 
 
 class QuantTests(unittest.TestCase):
+    def test_alignment_uses_shared_dates_not_trailing_lengths(self) -> None:
+        left = [{"date": day, "close": value} for day, value in [
+            ("2024-01-01", 100), ("2024-01-02", 130),
+            ("2024-01-03", 110), ("2024-01-04", 121),
+        ]]
+        right = [{"date": day, "close": value} for day, value in [
+            ("2024-01-01", 50), ("2024-01-03", 55), ("2024-01-04", 66),
+        ]]
+        self.assertEqual(_aligned_prices(left, right), ([100, 110, 121], [50, 55, 66]))
+
     def test_historical_metrics_and_drawdown(self) -> None:
         prices = [100, 110, 90, 120]
         for value in returns_from_prices([100, 110, 121]):
@@ -360,6 +372,133 @@ class LocalServiceTests(unittest.TestCase):
                 {call.args[0] for call in market_history.call_args_list},
                 {"BND", "VTI"},
             )
+            with patch("ledgerline.server._parse_market_history", side_effect=AssertionError("unexpected network lookup")):
+                with urlopen(f"{base_url}/api/portfolio") as response:
+                    saved = json.load(response)
+            self.assertEqual(saved["report"]["market_value"], 46)
+            self.assertEqual(saved["report"]["oldest_price_as_of"], "2024-01-03")
+            self.assertTrue(any(item["title"] == "Prices are stale" for item in saved["insights"]))
+            self.assertEqual(saved["allocations"], [])
+
+            request = Request(
+                f"{base_url}/api/portfolio/targets",
+                data=json.dumps({"targets": {"BND": 60, "VTI": 40}}).encode(),
+                headers={"Content-Type": "application/json"}, method="PUT",
+            )
+            with urlopen(request) as response:
+                self.assertEqual(json.load(response)["targets"], {"BND": 60, "VTI": 40})
+            request = Request(
+                f"{base_url}/api/portfolio/targets",
+                data=json.dumps({"targets": {"BND": 60, "VTI": 39.99}}).encode(),
+                headers={"Content-Type": "application/json"}, method="PUT",
+            )
+            with self.assertRaises(HTTPError) as raised:
+                urlopen(request)
+            self.assertEqual(raised.exception.code, 400)
+            raised.exception.close()
+            request = Request(
+                f"{base_url}/api/portfolio/targets",
+                data=json.dumps({"targets": {"BND": 60.001, "VTI": 39.999}}).encode(),
+                headers={"Content-Type": "application/json"}, method="PUT",
+            )
+            with self.assertRaises(HTTPError) as raised:
+                urlopen(request)
+            self.assertEqual(raised.exception.code, 400)
+            raised.exception.close()
+            with urlopen(f"{base_url}/api/portfolio") as response:
+                self.assertEqual(json.load(response)["targets"], {"BND": 60, "VTI": 40})
+
+            request = Request(
+                f"{base_url}/api/holdings",
+                data=json.dumps({"ticker": "BND", "quantity": 3.1234, "cost_basis": 20, "expense_ratio": 0.0003}).encode(),
+                headers={"Content-Type": "application/json"}, method="PUT",
+            )
+            with urlopen(request) as response:
+                updated = json.load(response)
+            self.assertEqual(updated["quantity"], 3.1234)
+            self.assertEqual(updated["expense_ratio"], 0.0003)
+            with urlopen(f"{base_url}/api/portfolio") as response:
+                self.assertIsNone(json.load(response)["report"])
+            with urlopen(f"{base_url}/api/data/export") as response:
+                exported = json.load(response)
+            self.assertEqual(len(exported["portfolio_targets"]), 2)
+            self.assertEqual(exported["portfolio_snapshot"], [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_dashboard_drift_and_missing_price_suppression(self) -> None:
+        today = date.today()
+        history = [
+            {"date": (today - timedelta(days=2 - index)).isoformat(), "close": 100}
+            for index in range(3)
+        ]
+        holdings = [
+            {"ticker": "BND", "quantity": 4, "cost_basis": 300, "expense_ratio": None},
+            {"ticker": "VTI", "quantity": 6, "cost_basis": 500, "expense_ratio": None},
+        ]
+        with db.connect() as connection:
+            connection.executemany(
+                "INSERT INTO holdings (ticker, quantity, cost_basis, expense_ratio, updated_at) VALUES (?, ?, ?, ?, ?)",
+                [(item["ticker"], item["quantity"], item["cost_basis"], None, today.isoformat()) for item in holdings],
+            )
+            connection.executemany(
+                "INSERT INTO portfolio_targets (ticker, target_percent) VALUES (?, ?)",
+                [("BND", 30), ("VTI", 70)],
+            )
+            report = _portfolio_review(holdings, {"BND": history, "VTI": history}, {})
+            connection.execute("INSERT INTO portfolio_snapshot VALUES (1, ?)", (json.dumps(report),))
+            result = _portfolio_dashboard(connection)
+            bnd = next(item for item in result["allocations"] if item["ticker"] == "BND")
+            self.assertAlmostEqual(bnd["drift"], 0.1)
+            self.assertEqual(bnd["target_value"], 300)
+            self.assertEqual(bnd["difference"], -100)
+            self.assertIn("10.0 percentage points above", result["insights"][0]["detail"])
+
+            connection.execute("UPDATE portfolio_targets SET target_percent = 39 WHERE ticker = 'BND'")
+            connection.execute("UPDATE portfolio_targets SET target_percent = 61 WHERE ticker = 'VTI'")
+            result = _portfolio_dashboard(connection)
+            self.assertTrue(any("1.0 percentage points above" in item["detail"] for item in result["insights"]))
+
+            report = _portfolio_review(holdings, {"BND": history}, {"VTI": "Unavailable"})
+            connection.execute("UPDATE portfolio_snapshot SET report_json = ?", (json.dumps(report),))
+            result = _portfolio_dashboard(connection)
+            self.assertEqual(result["allocations"], [])
+            self.assertEqual(result["insights"][0]["title"], "Prices unavailable")
+            clear_local_data(connection)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM portfolio_snapshot").fetchone()[0], 0)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM portfolio_targets").fetchone()[0], 0)
+
+    def test_research_aligns_dates_and_reports_fee_coverage(self) -> None:
+        with db.connect() as connection:
+            connection.executemany(
+                "INSERT INTO holdings (ticker, quantity, cost_basis, expense_ratio, updated_at) VALUES (?, ?, ?, ?, ?)",
+                [("BND", 1, 0, 0.01, "2024-01-01"), ("VTI", 1, 0, None, "2024-01-01")],
+            )
+            connection.execute(
+                "INSERT INTO consent (scope, version, granted_at, purpose) VALUES (?, ?, ?, ?)",
+                ("local_data_and_market_lookup", "1.1", "2024-01-01", "Test"),
+            )
+        dates = ["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"]
+        histories = {
+            "AAA": [{"date": day, "close": value} for day, value in zip(dates, [100, 130, 110, 121])],
+            "SPY": [{"date": dates[i], "close": value} for i, value in [(0, 50), (2, 55), (3, 66)]],
+            "BND": [{"date": dates[i], "close": value} for i, value in [(0, 50), (2, 55), (3, 66)]],
+            "VTI": [{"date": day, "close": value} for day, value in zip(dates, [60, 65, 70, 99])],
+        }
+        server = ThreadingHTTPServer(("127.0.0.1", 0), LedgerlineHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch("ledgerline.server._parse_market_history", side_effect=lambda ticker: (histories[ticker], "test")):
+                with urlopen(f"http://127.0.0.1:{server.server_port}/api/research/AAA?horizon_years=1&proposed_amount=100") as response:
+                    report = json.load(response)
+            aligned = ([100, 110, 121], [50, 55, 66])
+            self.assertAlmostEqual(report["beta_vs_spy"], portfolio_beta(*aligned))
+            self.assertAlmostEqual(report["portfolio"]["correlation_with_recorded_holdings"]["BND"], correlation(*aligned))
+            self.assertAlmostEqual(report["portfolio"]["blended_expense_ratio"], 0.01)
+            self.assertAlmostEqual(report["portfolio"]["fee_coverage"], 66 / 165)
         finally:
             server.shutdown()
             server.server_close()

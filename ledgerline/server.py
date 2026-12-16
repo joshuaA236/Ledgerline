@@ -734,6 +734,15 @@ def _parse_market_history(ticker: str) -> tuple[list[dict[str, Any]], str]:
     return history, retrieved
 
 
+def _aligned_prices(
+    left: list[dict[str, Any]], right: list[dict[str, Any]],
+) -> tuple[list[float], list[float]]:
+    left_by_date = {point["date"]: point["close"] for point in left}
+    right_by_date = {point["date"]: point["close"] for point in right}
+    dates = sorted(left_by_date.keys() & right_by_date.keys())
+    return [left_by_date[day] for day in dates], [right_by_date[day] for day in dates]
+
+
 def _portfolio_review(
     holdings: list[dict[str, Any]],
     histories: dict[str, list[dict[str, Any]]],
@@ -865,6 +874,7 @@ def _portfolio_review(
         "source": "Delayed daily prices from Stooq, with Yahoo fallback",
         "reviewed_at": now_iso(),
         "data_as_of": max(data_dates, default=None),
+        "oldest_price_as_of": min(data_dates, default=None),
         "holding_count": holding_count,
         "priced_count": priced_count,
         "price_coverage": priced_count / holding_count if holding_count else None,
@@ -904,11 +914,79 @@ def _portfolio_review(
     }
 
 
+def _portfolio_dashboard(connection: Any) -> dict[str, Any]:
+    holdings = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")]
+    targets = {
+        row["ticker"]: row["target_percent"]
+        for row in connection.execute("SELECT ticker, target_percent FROM portfolio_targets ORDER BY ticker")
+    }
+    row = connection.execute("SELECT report_json FROM portfolio_snapshot WHERE id = 1").fetchone()
+    report = json.loads(row["report_json"]) if row else None
+    insights: list[dict[str, str]] = []
+    allocations: list[dict[str, Any]] = []
+    targets_complete = bool(holdings) and set(targets) == {item["ticker"] for item in holdings}
+    targets_complete = targets_complete and abs(sum(targets.values()) - 100) < 0.005
+    if report:
+        stale = [
+            item["ticker"] for item in report["holdings"]
+            if item["price_as_of"] and (date.today() - date.fromisoformat(item["price_as_of"])).days > 14
+        ]
+        missing = [item["ticker"] for item in report["holdings"] if item["market_value"] is None]
+        if missing:
+            insights.append({
+                "priority": "High", "title": "Prices unavailable",
+                "detail": f"Refresh or check prices for {', '.join(missing)}. Portfolio value and weights exclude these holdings.",
+                "risk": "Allocation comparisons are unavailable until all holdings are priced.",
+            })
+        if stale:
+            insights.append({
+                "priority": "High", "title": "Prices are stale",
+                "detail": f"Prices for {', '.join(stale)} are more than 14 days old.",
+                "risk": "Refresh prices before using allocation comparisons.",
+            })
+        usable = not missing and not stale and report["market_value"] > 0
+        if targets_complete and usable:
+            for item in report["holdings"]:
+                target = targets[item["ticker"]] / 100
+                drift = item["weight"] - target
+                allocations.append({
+                    "ticker": item["ticker"], "current": item["weight"], "target": target,
+                    "drift": drift, "target_value": round(report["market_value"] * target, 2),
+                    "difference": round(report["market_value"] * target - item["market_value"], 2),
+                })
+            for item in sorted(allocations, key=lambda value: abs(value["drift"]), reverse=True):
+                if abs(item["drift"]) + 1e-12 >= 0.01:
+                    direction = "above" if item["drift"] > 0 else "below"
+                    consideration = (
+                        "Consider directing new contributions toward underweight holdings."
+                        if item["drift"] > 0
+                        else "Consider whether a new contribution fits your plan."
+                    )
+                    insights.append({
+                        "priority": "Review", "title": f"Review {item['ticker']} allocation",
+                        "detail": (
+                            f"{item['ticker']} is {abs(item['drift']) * 100:.1f} percentage points {direction} "
+                            f"your {item['target'] * 100:.1f}% target. {consideration}"
+                        ),
+                        "risk": "Targets are yours, not recommendations. Selling may involve taxes and fees.",
+                    })
+    if holdings and not targets_complete:
+        insights.append({
+            "priority": "Setup", "title": "Set allocation targets",
+            "detail": "Enter a target for each holding; targets must add up to 100%.",
+            "risk": "Targets reflect your choices and do not assess suitability.",
+        })
+    return {
+        "holdings": holdings, "targets": targets, "targets_complete": targets_complete,
+        "report": report, "allocations": allocations, "insights": insights,
+    }
+
+
 def clear_local_data(connection: Any) -> dict[str, Any]:
     connection.execute("PRAGMA secure_delete = ON")
     for table in (
         "transactions", "debts", "accounts", "category_rules", "budgets", "goals",
-        "debt_comparisons", "holdings", "scenarios", "forecast_runs", "research_reports", "audit_events", "consent",
+        "debt_comparisons", "portfolio_targets", "portfolio_snapshot", "holdings", "scenarios", "forecast_runs", "research_reports", "audit_events", "consent",
     ):
         connection.execute(f"DELETE FROM {table}")
     connection.commit()
@@ -1120,6 +1198,9 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
             elif path == "/api/holdings":
                 with connect() as connection:
                     self._json([_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")])
+            elif path == "/api/portfolio":
+                with connect() as connection:
+                    self._json(_portfolio_dashboard(connection))
             elif path == "/api/reports":
                 with connect() as connection:
                     reports = connection.execute(
@@ -1249,6 +1330,8 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                 self._update_goal(unquote(path.rsplit("/", 1)[-1]), body)
             elif path == "/api/holdings":
                 self._save_holding(body)
+            elif path == "/api/portfolio/targets":
+                self._save_portfolio_targets(body)
             else:
                 raise RequestError(404, "Not found.")
         except (RequestError, ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
@@ -1304,6 +1387,8 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                     cursor = connection.execute(f"DELETE FROM {table} WHERE {column} = ?", (value,))
                     if not cursor.rowcount:
                         raise RequestError(404, f"{kind[:-1].title()} not found.")
+                    if kind == "holdings":
+                        connection.execute("DELETE FROM portfolio_snapshot")
                     _audit(connection, f"delete_{kind[:-1]}", value)
                 self._json({"deleted": True})
             elif path == "/api/data":
@@ -1329,14 +1414,14 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
             self._request_error(exc)
 
     @staticmethod
-    def _number(value: Any, label: str, minimum: float = 0, maximum: float = 100_000_000) -> float:
+    def _number(value: Any, label: str, minimum: float = 0, maximum: float = 100_000_000, precision: int | None = 2) -> float:
         try:
             number = float(value)
         except (TypeError, ValueError) as exc:
             raise RequestError(400, f"{label} must be a number.") from exc
         if not math.isfinite(number) or not minimum <= number <= maximum:
             raise RequestError(400, f"{label} is outside the supported range.")
-        return round(number, 2)
+        return round(number, precision) if precision is not None else number
 
     def _import_file(self) -> None:
         content_type = self.headers.get("Content-Type", "")
@@ -1634,13 +1719,13 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         ticker = str(body.get("ticker", "")).upper().strip()
         if not re.fullmatch(r"[A-Z0-9.^-]{1,12}", ticker):
             raise RequestError(400, "Enter a valid US ticker symbol.")
-        quantity = self._number(body.get("quantity"), "Quantity", maximum=100_000_000)
+        quantity = self._number(body.get("quantity"), "Quantity", maximum=100_000_000, precision=None)
         cost_basis = self._number(body.get("cost_basis", 0), "Cost basis")
         expense_ratio = body.get("expense_ratio")
         if expense_ratio in ("", None):
             expense_ratio = None
         else:
-            expense_ratio = self._number(expense_ratio, "Expense ratio", maximum=1)
+            expense_ratio = self._number(expense_ratio, "Expense ratio", maximum=1, precision=None)
         with connect() as connection:
             connection.execute(
                 "INSERT INTO holdings (ticker, quantity, cost_basis, expense_ratio, updated_at) VALUES (?, ?, ?, ?, ?) "
@@ -1648,9 +1733,34 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                 "expense_ratio = excluded.expense_ratio, updated_at = excluded.updated_at",
                 (ticker, quantity, cost_basis, expense_ratio, now_iso()),
             )
+            connection.execute("DELETE FROM portfolio_snapshot")
             _audit(connection, "save_holding", ticker)
             result = _row_dict(connection.execute("SELECT * FROM holdings WHERE ticker = ?", (ticker,)).fetchone())
         self._json(result)
+
+    def _save_portfolio_targets(self, body: dict[str, Any]) -> None:
+        targets = body.get("targets")
+        if not isinstance(targets, dict):
+            raise RequestError(400, "Provide a target percentage for each holding.")
+        values = {
+            ticker: self._number(value, f"Target for {ticker}", maximum=100, precision=None)
+            for ticker, value in targets.items()
+        }
+        if any(abs(value * 100 - round(value * 100)) > 1e-8 for value in values.values()):
+            raise RequestError(400, "Target percentages can have at most two decimal places.")
+        values = {ticker: round(value, 2) for ticker, value in values.items()}
+        with connect() as connection:
+            tickers = {row["ticker"] for row in connection.execute("SELECT ticker FROM holdings")}
+            if not tickers or set(values) != tickers:
+                raise RequestError(400, "Provide a target for every current holding.")
+            if abs(sum(values.values()) - 100) >= 0.005:
+                raise RequestError(400, "Target percentages must add up to 100%.")
+            connection.execute("DELETE FROM portfolio_targets")
+            connection.executemany(
+                "INSERT INTO portfolio_targets (ticker, target_percent) VALUES (?, ?)", values.items(),
+            )
+            _audit(connection, "save_portfolio_targets", "holdings")
+        self._json({"targets": values})
 
     def _review_portfolio(self, holdings: list[dict[str, Any]]) -> None:
         histories = {}
@@ -1663,7 +1773,17 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                 failures[ticker] = str(exc)
             else:
                 histories[ticker] = history
-        self._json(_portfolio_review(holdings, histories, failures))
+        report = _portfolio_review(holdings, histories, failures)
+        with connect() as connection:
+            current = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")]
+            if current != holdings:
+                raise RequestError(409, "Holdings changed during the review. Please refresh prices again.")
+            connection.execute(
+                "INSERT INTO portfolio_snapshot (id, report_json) VALUES (1, ?) "
+                "ON CONFLICT(id) DO UPDATE SET report_json = excluded.report_json",
+                (json.dumps(report, allow_nan=False),),
+            )
+        self._json(report)
 
     def _research(self, ticker: str, horizon: int, amount: float) -> None:
         if not math.isfinite(amount) or amount < 0 or amount > 10_000_000:
@@ -1674,35 +1794,37 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         ranges = bootstrap_ranges(prices, horizon, f"{ticker}:{history[-1]['date']}:{horizon}")
         try:
             benchmark, _ = _parse_market_history("SPY")
-            beta = portfolio_beta(prices, [point["close"] for point in benchmark])
+            asset_aligned, benchmark_aligned = _aligned_prices(history, benchmark)
+            beta = portfolio_beta(asset_aligned, benchmark_aligned)
         except RequestError:
             beta = None
         with connect() as connection:
             holdings = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")]
             valued = []
             market_values = {}
-            price_history: dict[str, list[float]] = {}
+            price_history: dict[str, list[dict[str, Any]]] = {}
             for holding in holdings:
                 try:
                     prices_for_holding, _ = _parse_market_history(holding["ticker"])
                     value = holding["quantity"] * prices_for_holding[-1]["close"]
                     market_values[holding["ticker"]] = value
-                    price_history[holding["ticker"]] = [point["close"] for point in prices_for_holding]
+                    price_history[holding["ticker"]] = prices_for_holding
                     valued.append({**holding, "market_value": round(value, 2), "price_status": "available"})
                 except RequestError as exc:
                     valued.append({**holding, "market_value": None, "price_status": str(exc)})
             existing_total = sum(market_values.values())
             weight = (market_values.get(ticker, 0) + amount) / (existing_total + amount) if existing_total + amount else None
             concentration = sum(sorted(market_values.values(), reverse=True)[:5]) / existing_total if existing_total else None
-            fee_total = sum((holding["expense_ratio"] or 0) * market_values.get(holding["ticker"], 0) for holding in holdings)
-            blended_fee = fee_total / existing_total if existing_total else None
+            fee_total = sum(holding["expense_ratio"] * market_values.get(holding["ticker"], 0) for holding in holdings if holding["expense_ratio"] is not None)
+            fee_value = sum(market_values.get(holding["ticker"], 0) for holding in holdings if holding["expense_ratio"] is not None)
+            blended_fee = fee_total / fee_value if fee_value else None
             proposed_values = dict(market_values)
             proposed_values[ticker] = proposed_values.get(ticker, 0) + amount
             proposed_total = existing_total + amount
             concentration_after = sum(sorted(proposed_values.values(), reverse=True)[:5]) / proposed_total if proposed_total else None
             correlations = {
-                holding_ticker: correlation(prices, history)
-                for holding_ticker, history in price_history.items()
+                holding_ticker: correlation(*_aligned_prices(history, holding_history))
+                for holding_ticker, holding_history in price_history.items()
                 if holding_ticker != ticker
             }
         report = {
@@ -1717,7 +1839,8 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                 "holdings": valued, "market_value": round(existing_total, 2), "proposed_weight_after": weight,
                 "top_five_concentration_before": concentration, "top_five_concentration_after": concentration_after,
                 "blended_expense_ratio": blended_fee, "correlation_with_recorded_holdings": correlations,
-                "note": "Expense ratios use values you entered. Unpriced holdings are excluded. Fund constituent overlap and sector data are not included.",
+                "fee_coverage": fee_value / existing_total if existing_total else None,
+                "note": "Expense ratios use only values you entered. Unpriced holdings are excluded. Fund constituent overlap and sector data are not included.",
             },
             "history": [{"date": row["date"], "close": round(row["close"], 4)} for row in history[-252:]],
             "limitations": [
@@ -1758,7 +1881,7 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
     def _export(self) -> None:
         tables = [
             "accounts", "transactions", "category_rules", "budgets", "goals", "debts",
-            "debt_comparisons", "holdings", "scenarios", "forecast_runs", "research_reports", "audit_events", "consent",
+            "debt_comparisons", "holdings", "portfolio_targets", "portfolio_snapshot", "scenarios", "forecast_runs", "research_reports", "audit_events", "consent",
         ]
         with connect() as connection:
             output: dict[str, Any] = {"exported_at": now_iso(), "format_version": 1}

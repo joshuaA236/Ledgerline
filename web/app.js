@@ -6,6 +6,7 @@ const CONSENT_STORAGE_KEY = "ledgerline-consent-v1.1";
 const CURRENCY = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 const CURRENCY_CENTS = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const NAV = [
+  ["portfolio", "◉", "Portfolio"],
   ["dashboard", "◫", "Overview"],
   ["transactions", "↕", "Transactions"],
   ["budgets", "▤", "Budgets"],
@@ -14,7 +15,7 @@ const NAV = [
   ["research", "⌁", "Investment research"],
   ["settings", "⚙", "Data & settings"],
 ];
-let activePage = "dashboard";
+let activePage = "portfolio";
 let cachedSummary = null;
 let categories = [];
 let lastFreshness = "Local storage · no imported data";
@@ -124,6 +125,40 @@ function chartMarkup(forecast) {
     <details><summary class="text-link">View the 90-day data table</summary><div class="table-wrap"><table><caption class="visually-hidden">All 90 daily cash-flow projection percentile values</caption><thead><tr><th>Horizon</th><th>P5</th><th>P10</th><th>P25</th><th>P50 median</th><th>P75</th><th>P90</th><th>P95</th></tr></thead><tbody>${table}</tbody></table></div></details>
     <p class="small muted">Estimated probability of dropping below $0: ${esc(pct(forecast.probability_below_zero))} · Below $${esc(forecast.low_balance_threshold)}: ${esc(pct(forecast.probability_below_500))} · Source: your imported transaction history and account balances.</p>
   </div>`;
+}
+
+function renderPortfolio(data) {
+  const report = data.report;
+  const freshness = report
+    ? `Saved review · ${shortDate(report.reviewed_at)}`
+    : "No saved price review";
+  const refresh = data.holdings.length
+    ? `<div class="button-row"><button class="button button-primary" data-action="refresh-portfolio">Refresh delayed prices</button><span class="field-help">Sends saved ticker symbols to price providers only when clicked.</span></div>`
+    : "";
+  const targets = data.holdings.length
+    ? `<form id="portfolio-targets-form" class="form-grid">${data.holdings.map((item) => `<div class="field"><label for="target-${esc(item.ticker)}">${esc(item.ticker)} target (%)</label><input id="target-${esc(item.ticker)}" name="${esc(item.ticker)}" type="number" min="0" max="100" step="0.01" value="${esc(data.targets[item.ticker] ?? "")}" required></div>`).join("")}<div class="full-width"><button class="button" type="submit">Save targets</button><div class="form-result" aria-live="polite"></div></div></form>`
+    : `<p class="muted small">Add holdings before setting targets.</p>`;
+  const insights = data.insights.length
+    ? `<div class="alert-list">${data.insights.slice(0, 3).map((item) => `<article class="alert-item"><div class="alert-symbol" aria-hidden="true">i</div><div><strong>${esc(item.title)} · ${esc(item.priority)}</strong><p>${esc(item.detail)}</p><p>${esc(item.risk)}</p></div></article>`).join("")}</div>${data.insights.length > 3 ? `<details><summary class="text-link">Show ${data.insights.length - 3} more insights</summary><div class="alert-list">${data.insights.slice(3).map((item) => `<article class="alert-item"><div class="alert-symbol" aria-hidden="true">i</div><div><strong>${esc(item.title)} · ${esc(item.priority)}</strong><p>${esc(item.detail)}</p><p>${esc(item.risk)}</p></div></article>`).join("")}</div></details>` : ""}`
+    : `<p class="muted small">${data.allocations.length ? "No target differences of one percentage point or more to review." : "Refresh prices and set targets to see portfolio insights."}</p>`;
+  const rows = (report?.holdings || data.holdings).map((item) => `<tr><td><strong>${esc(item.ticker)}</strong>${item.asset_class ? `<small> ${esc(item.asset_class)}</small>` : ""}</td><td>${esc(item.quantity)}</td><td>${item.price == null ? "Unavailable" : money(item.price, true)}</td><td>${item.market_value == null ? "Unavailable" : money(item.market_value, true)}</td><td>${pct(item.weight, 1)}</td><td>${item.unrealized_gain_loss == null ? "Unknown" : money(item.unrealized_gain_loss, true)}</td><td>${esc(shortDate(item.price_as_of))}</td></tr>`).join("");
+  const allocations = data.allocations.length
+    ? `<div class="spending-list">${data.allocations.map((item) => `<div><div class="goal-top"><strong>${esc(item.ticker)}</strong><span>${pct(item.current, 1)} current · ${pct(item.target, 1)} target</span></div><div class="bar-track" role="img" aria-label="${esc(item.ticker)}: ${pct(item.current, 1)} current, ${pct(item.target, 1)} target"><div class="bar-fill" style="width:${Math.min(100, item.current * 100)}%"></div></div></div>`).join("")}</div><div class="table-wrap"><table><caption class="visually-hidden">Current and target allocations</caption><thead><tr><th>Holding</th><th>Current</th><th>Target</th><th>Difference</th><th>Target value</th><th>Value to target</th></tr></thead><tbody>${data.allocations.map((item) => `<tr><td>${esc(item.ticker)}</td><td>${pct(item.current, 1)}</td><td>${pct(item.target, 1)}</td><td>${(item.drift * 100).toFixed(1)} pp</td><td>${money(item.target_value, true)}</td><td>${money(item.difference, true)}</td></tr>`).join("")}</tbody></table></div><p class="disclaimer">Value to target is target value minus current value at the saved portfolio value. It is not a trade instruction and excludes taxes and fees.</p>`
+    : `<p class="muted small">Allocation comparisons require targets totaling 100% and current prices for every holding.</p>`;
+  const mix = report?.asset_mix.length
+    ? `<div class="spending-list">${report.asset_mix.map((item) => `<div class="spending-row"><span class="spending-name">${esc(item.asset_class)}</span><div class="bar-track" role="img" aria-label="${esc(item.asset_class)} ${pct(item.weight, 1)} of priced holdings"><div class="bar-fill" style="width:${Math.min(100, (item.weight || 0) * 100)}%"></div></div><span class="amount">${pct(item.weight, 1)}</span></div>`).join("")}</div><p class="disclaimer">Approximate ticker labels, not fund look-through; unclassified holdings are shown separately.</p>`
+    : `<p class="muted small">No priced asset mix available.</p>`;
+  const summary = report
+    ? `<div class="grid metric-grid">${metricCard("Priced holdings", money(report.market_value, true), `${report.priced_count} of ${report.holding_count} holdings priced`, "delayed daily closes")}${metricCard("Gain/loss on entered basis", report.cost_basis_coverage > 0 ? money(report.known_unrealized_gain_loss, true) : "Unknown", `Basis coverage ${pct(report.cost_basis_coverage)}`, "not personal return")}${metricCard("Largest position", pct(report.largest_position_weight, 1), "Share of priced holdings", "saved review")}${metricCard("Historical volatility", report.portfolio_history?.observations >= 64 ? pct(report.portfolio_history.metrics.volatility, 1) : "Unavailable", "Needs 63 returns; not account performance", "historical proxy")}</div>`
+    : `<div class="card">${emptyState(data.holdings.length ? "No price review yet" : "Start your portfolio", data.holdings.length ? "Refresh delayed prices to see the value and allocation of your saved holdings." : "Add holdings in Investment research, then return here for a portfolio snapshot.")}${data.holdings.length ? "" : `<div class="button-row"><button class="button button-primary" data-page="research">Add holdings</button></div>`}</div>`;
+  pageRoot().innerHTML = `${pageHeading("Portfolio", "Your holdings, allocation and the most important items to review.", freshness)}
+    <div class="stack">${refresh}${summary}
+    ${report ? `<p class="disclaimer">Prices dated ${esc(shortDate(report.oldest_price_as_of))} – ${esc(shortDate(report.data_as_of))}. Values exclude unpriced positions; each holding shows its price date. Saved review ${esc(shortDate(report.reviewed_at))}.</p>` : ""}
+    ${card("Actions to consider", "Data quality and differences from your targets, not trading advice.", insights)}
+    <div class="grid two-col">${card("Current versus target", "Targets are your own choices, not suggested allocations.", allocations)}${card("Approximate asset mix", "Share of priced holdings", mix)}</div>
+    ${card("Holdings", "Gain/loss requires entered total cost basis and excludes dividends and taxes.", rows ? `<div class="table-wrap"><table><thead><tr><th>Holding</th><th>Units</th><th>Price</th><th>Value</th><th>Weight</th><th>Gain / loss</th><th>Price date</th></tr></thead><tbody>${rows}</tbody></table></div><button class="text-link" data-page="research">Manage holdings and view detailed research</button>` : `<p class="muted small">Add holdings to see the table.</p><button class="text-link" data-page="research">Manage holdings</button>`)}
+    ${card("Your allocation targets", "Enter a percentage for every holding; the total must equal 100%.", targets)}
+    <p class="disclaimer">Educational decision support only, not investment or tax advice. This portfolio is separate from manually entered account balances. No trades are placed.</p></div>`;
 }
 
 function renderDashboard(summary) {
@@ -279,7 +314,7 @@ async function renderResearch() {
     <div class="field"><label for="holding-ticker">Ticker</label><input id="holding-ticker" name="ticker" required maxlength="12"></div>
     <div class="field"><label for="holding-quantity">Units owned</label><input id="holding-quantity" name="quantity" type="number" min="0" step="any" required></div>
     <div class="field"><label for="holding-cost">Total cost basis (USD)</label><input id="holding-cost" name="cost_basis" type="number" min="0" step="0.01" value="0"></div>
-    <div class="field"><label for="holding-fee">Expense ratio (optional)</label><input id="holding-fee" name="expense_ratio" type="number" min="0" max="1" step="0.0001" placeholder="e.g. 0.0003"><span class="field-help">Enter as a decimal: 0.0003 = 0.03%.</span></div>
+    <div class="field"><label for="holding-fee">Expense ratio (optional)</label><input id="holding-fee" name="expense_ratio" type="number" min="0" max="1" step="0.0001" placeholder="e.g. 0.0003"><span class="field-help">Enter as a decimal: 0.0003 = 0.03%. Check values saved in older versions; they may have been rounded.</span></div>
     <div class="full-width button-row"><button class="button" type="submit" data-holding-submit>Save holding locally</button><button class="button" type="button" data-action="cancel-holding-edit" hidden>Cancel edit</button><div class="form-result" aria-live="polite"></div></div>
   </form>`;
   const portfolioReview = holdings.length
@@ -305,7 +340,7 @@ async function renderSettings() {
   pageRoot().innerHTML = `${pageHeading("Data & settings", "Know what is stored, where it stays, and how to take it with you.")}
     <div class="stack">
       ${card("Local privacy", "Stored on this computer only", `      <div class="privacy-card"><strong>No account linking. No cloud sync. No telemetry.</strong><p>Financial records are stored in a SQLite database at <code>${esc(summary.storage_path || "~/.ledgerline/ledgerline.sqlite3")}</code>. The app binds only to 127.0.0.1. The database is not encrypted at rest; protect your computer account and disk.</p><p>Only when you explicitly run research, the requested ticker, SPY, and any saved holding tickers needed for the report are sent to Stooq or Yahoo for delayed daily prices. Quantities, cost basis, balances, and transactions stay local.</p></div><div class="settings-section"><h3>Your accounts and balance sources</h3>${accountList}${accountForm}</div>`)}
-      ${card("Export your data", "Downloads a JSON file containing accounts, transactions, category rules, budgets, goals, holdings, saved scenarios, forecasts, research reports, consent records, and audit history.", `<a class="button button-primary" href="/api/data/export">Export all data as JSON</a>`)}
+      ${card("Export your data", "Downloads a JSON file containing accounts, transactions, category rules, budgets, goals, holdings, allocation targets, saved portfolio review, scenarios, forecasts, research reports, consent records, and audit history.", `<a class="button button-primary" href="/api/data/export">Export all data as JSON</a>`)}
       ${card("Revoke consent", "Stops access to the workspace until you review the consent notice again. Existing records remain until you separately delete them.", `<button class="button" data-action="revoke-consent">Revoke local consent</button>`)}
       ${card("Delete local data", "This permanently deletes all Ledgerline data in the local database. It cannot be undone.", `<div class="button-row"><button class="button button-danger" data-action="delete-data">Delete all local data</button><span class="field-help">A deletion receipt is shown after completion.</span></div>`)}
       ${card("Limitations and controls", `<span class="small">Educational decision support only; not a financial, investment, or tax adviser. No trades, payments, or money movement. Forecasts are uncertain and may be wrong. Stooq and Yahoo price data may be delayed or incomplete; you are responsible for checking licensing and source terms for your personal use. Fundamentals, valuations, sector classifications, ETF constituent overlap, and licensed expense-ratio feeds are not provided. No personal data is used for model training.</span>`) }
@@ -327,7 +362,9 @@ function renderConsent() {
 }
 
 async function renderPage() {
-  if (activePage === "dashboard") {
+  if (activePage === "portfolio") {
+    renderPortfolio(await api("/api/portfolio"));
+  } else if (activePage === "dashboard") {
     const summary = await api("/api/summary");
     renderDashboard(summary);
   } else if (activePage === "transactions") await renderTransactions();
@@ -403,7 +440,7 @@ document.addEventListener("click", async (event) => {
         body: JSON.stringify({ accepted: true, version: CONSENT_VERSION }),
       });
       localStorage.setItem(CONSENT_STORAGE_KEY, "accepted");
-      await navigate("dashboard");
+      await navigate("portfolio");
     } else if (action === "choose-import") {
       await navigate("transactions");
       document.querySelector("#statement-file")?.click();
@@ -458,6 +495,16 @@ document.addEventListener("click", async (event) => {
       output.scrollIntoView({ block: "start" });
       const report = await api("/api/portfolio/review", { method: "POST" });
       output.innerHTML = portfolioReviewResult(report);
+    } else if (action === "refresh-portfolio") {
+      button.disabled = true;
+      button.textContent = "Refreshing delayed prices…";
+      try {
+        await api("/api/portfolio/review", { method: "POST" });
+        await navigate("portfolio");
+      } finally {
+        button.disabled = false;
+        button.textContent = "Refresh delayed prices";
+      }
     } else if (action === "replay-scenario") {
       const result = await api(`/api/scenarios/${encodeURIComponent(button.dataset.id)}/replay`, { method: "POST" });
       toast(`Scenario replayed. Monthly cash flow: ${money(result.result.scenario_monthly_surplus)}.`);
@@ -530,7 +577,11 @@ document.addEventListener("submit", async (event) => {
   };
   setBusy(true);
   try {
-    if (form.id === "import-form") {
+    if (form.id === "portfolio-targets-form") {
+      await api("/api/portfolio/targets", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ targets: values }) });
+      toast("Allocation targets saved.");
+      await navigate("portfolio");
+    } else if (form.id === "import-form") {
       const file = form.querySelector('input[type="file"]').files[0];
       if (!file) throw new Error("Choose a statement file first.");
       const payload = new FormData();
@@ -628,12 +679,13 @@ function researchResult(result) {
   return `<div class="stack">
     <section class="card">
       <div class="section-head"><div><div class="eyebrow">${esc(result.source)} · ${esc(result.data_as_of)}</div><h2>${esc(result.ticker)} historical research</h2><p>Retrieved ${esc(result.retrieved_at)} · Model ${esc(result.model_version)}</p></div></div>
+      ${result.model_version === "ledgerline-quant-1.0" ? `<div class="notice">This older report may have misaligned beta or correlations and may treat missing fees as zero. Run a new analysis to update it.</div>` : ""}
       ${result.data_stale ? `<div class="notice">Latest market observation is more than 14 days old. Treat this report as stale.</div>` : ""}
       <div class="grid metric-grid">${metricCard("Annualized return", pct(metrics.cagr, 1), `${metrics.observations} closing prices`, result.source)}${metricCard("Annualized volatility", pct(metrics.volatility, 1), "Standard deviation of daily returns", result.source)}${metricCard("Worst drawdown", pct(metrics.max_drawdown, 1), "Largest peak-to-trough decline", result.source)}${metricCard("Sharpe ratio", metrics.sharpe_zero_rf == null ? "—" : metrics.sharpe_zero_rf.toFixed(2), "Zero risk-free-rate assumption", result.source)}${metricCard("Sortino ratio", metrics.sortino_zero_rf == null ? "—" : metrics.sortino_zero_rf.toFixed(2), "Zero risk-free-rate assumption", result.source)}${metricCard("Beta vs. SPY", result.beta_vs_spy == null ? "—" : result.beta_vs_spy.toFixed(2), "Historical relationship only", result.source)}</div>
       <svg class="forecast-svg" viewBox="0 0 620 195" role="img" aria-labelledby="research-chart-title research-chart-desc"><title id="research-chart-title">${esc(result.ticker)} historical closing prices</title><desc id="research-chart-desc">Historical daily closing prices. Past performance does not predict future results.</desc><line class="chart-grid" x1="40" y1="25" x2="600" y2="25"></line><line class="chart-grid" x1="40" y1="95" x2="600" y2="95"></line><line class="chart-grid" x1="40" y1="165" x2="600" y2="165"></line><polyline class="chart-p50" points="${line}"></polyline><text class="chart-axis" x="42" y="185">${esc(shortDate(rows[0]?.date))}</text><text class="chart-axis" x="535" y="185">${esc(shortDate(rows.at(-1)?.date))}</text><text class="chart-axis" x="0" y="18">${esc(money(max))}</text><text class="chart-axis" x="0" y="165">${esc(money(min))}</text></svg>
       <details><summary class="text-link">View historical price data</summary><div class="table-wrap" style="max-height:300px;overflow:auto"><table><caption class="visually-hidden">Historical daily closing prices used in the report</caption><thead><tr><th>Date</th><th>Closing price</th></tr></thead><tbody>${priceRows}</tbody></table></div></details>
     </section>
-    <div class="grid two-col">${card("Historical bootstrap ranges", `Illustrative outcomes over ${result.scenario_horizon_years} years · proposed amount ${money(result.proposed_amount)}`, `<div class="table-wrap"><table><thead><tr><th>Range</th><th>Return from start</th><th>Value of proposed amount</th></tr></thead><tbody>${scenarioRows}</tbody></table></div><p class="disclaimer">P5/P50/P95 historical bootstrap multiples; median is not a forecast. No point price target.</p>`)}${card("Portfolio fit (limited)", "Holdings are valued using delayed price history.", `<p>Your recorded portfolio: ${money(result.portfolio.market_value)}</p><p>Proposed weight after addition: ${result.portfolio.proposed_weight_after == null ? "—" : pct(result.portfolio.proposed_weight_after)}</p><p>Top-five concentration before → after: ${result.portfolio.top_five_concentration_before == null ? "—" : pct(result.portfolio.top_five_concentration_before)} → ${result.portfolio.top_five_concentration_after == null ? "—" : pct(result.portfolio.top_five_concentration_after)}</p><p>Blended entered expense ratio: ${result.portfolio.blended_expense_ratio == null ? "Not enough fee data" : pct(result.portfolio.blended_expense_ratio, 2)}</p><p>Historical correlation with recorded holdings: ${Object.entries(result.portfolio.correlation_with_recorded_holdings || {}).map(([ticker, value]) => `${esc(ticker)} ${value == null ? "—" : Number(value).toFixed(2)}`).join(" · ") || "No priced comparison holdings"}</p>${holdings}<p class="disclaimer">${esc(result.portfolio.note)}</p>`)}</div>
+    <div class="grid two-col">${card("Historical bootstrap ranges", `Illustrative outcomes over ${result.scenario_horizon_years} years · proposed amount ${money(result.proposed_amount)}`, `<div class="table-wrap"><table><thead><tr><th>Range</th><th>Return from start</th><th>Value of proposed amount</th></tr></thead><tbody>${scenarioRows}</tbody></table></div><p class="disclaimer">P5/P50/P95 historical bootstrap multiples; median is not a forecast. No point price target.</p>`)}${card("Portfolio fit (limited)", "Holdings are valued using delayed price history.", `<p>Your recorded portfolio: ${money(result.portfolio.market_value)}</p><p>Proposed weight after addition: ${result.portfolio.proposed_weight_after == null ? "—" : pct(result.portfolio.proposed_weight_after)}</p><p>Top-five concentration before → after: ${result.portfolio.top_five_concentration_before == null ? "—" : pct(result.portfolio.top_five_concentration_before)} → ${result.portfolio.top_five_concentration_after == null ? "—" : pct(result.portfolio.top_five_concentration_after)}</p><p>Blended entered expense ratio: ${result.portfolio.blended_expense_ratio == null ? "Not enough fee data" : pct(result.portfolio.blended_expense_ratio, 2)} · Coverage: ${result.portfolio.fee_coverage == null ? "Not recorded" : pct(result.portfolio.fee_coverage)}</p><p>Historical correlation with recorded holdings: ${Object.entries(result.portfolio.correlation_with_recorded_holdings || {}).map(([ticker, value]) => `${esc(ticker)} ${value == null ? "—" : Number(value).toFixed(2)}`).join(" · ") || "No priced comparison holdings"}</p>${holdings}<p class="disclaimer">${esc(result.portfolio.note)}</p>`)}</div>
     ${card("Assumptions and limitations", "Review these before using any analysis.", `<ul class="small">${result.limitations.map((item) => `<li>${esc(item)}</li>`).join("")}</ul><p class="disclaimer">Source: Stooq delayed daily history. Data as of ${esc(result.data_as_of)}. Verify data freshness and source terms. Historical performance does not predict future results.</p>`) }
   </div>`;
 }
@@ -668,7 +720,7 @@ function portfolioReviewResult(report) {
     : "No expense ratios entered";
   return `<div class="stack">
     <section class="card">
-      <div class="section-head"><div><div class="eyebrow">${esc(report.source)} · Reviewed ${esc(shortDate(report.reviewed_at))}</div><h2>Current portfolio review</h2><p>Price data through ${esc(shortDate(report.data_as_of))}; each holding shows its own price date.</p></div></div>
+      <div class="section-head"><div><div class="eyebrow">${esc(report.source)} · Reviewed ${esc(shortDate(report.reviewed_at))}</div><h2>Current portfolio review</h2><p>Price dates ${esc(shortDate(report.oldest_price_as_of))} – ${esc(shortDate(report.data_as_of))}; each holding shows its own price date.</p></div></div>
       <div class="grid metric-grid">
         ${metricCard("Priced holdings value", money(report.market_value), "Unpriced holdings excluded", `${report.priced_count} of ${report.holding_count} holdings priced`)}
         ${metricCard("Largest position", pct(report.largest_position_weight, 1), "Share of priced portfolio", "Current position values")}

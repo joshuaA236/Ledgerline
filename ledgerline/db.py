@@ -76,6 +76,14 @@ CREATE TABLE IF NOT EXISTS holdings (
     expense_ratio REAL CHECK(expense_ratio IS NULL OR (expense_ratio >= 0 AND expense_ratio <= 1)),
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS portfolio_targets (
+    ticker TEXT PRIMARY KEY REFERENCES holdings(ticker) ON DELETE CASCADE,
+    target_percent REAL NOT NULL CHECK(target_percent >= 0 AND target_percent <= 100)
+);
+CREATE TABLE IF NOT EXISTS portfolio_snapshot (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    report_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS scenarios (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

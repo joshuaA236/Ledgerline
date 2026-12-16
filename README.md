@@ -62,6 +62,7 @@ Only import files you trust. Imports do not include an authenticated bank connec
 - Saved what-if scenarios for income, rent, spending, and goal contributions; saved scenarios can be replayed against current inputs.
 - Stock/ETF daily-price research with historical CAGR, volatility, drawdown, Sharpe/Sortino, beta to SPY, and a daily-return bootstrap range.
 - An explicit current-portfolio review with current position values and weights, price coverage, known-basis gain/loss, estimated entered fund fees, approximate ticker-based asset mix, historical risk metrics, and correlations. It does not analyze ETF constituent overlap or actual account-level performance.
+- A portfolio landing page showing the last locally saved price review, its price-date range, holdings, data-quality notices, and user-entered holding allocation targets. Targets must cover all recorded holdings and sum to 100%; differences of at least one percentage point are highlighted for review. Allocation comparisons are withheld when a holding is unpriced or its latest price is more than 14 days old. Editing holdings invalidates the saved review and requires a fresh lookup.
 - Saved research snapshots with model/data dates, assumptions, profile snapshot, and input hash.
 - Local account balance correction, export, and delete controls.
 
@@ -69,7 +70,11 @@ Only import files you trust. Imports do not include an authenticated bank connec
 
 Ledgerline is an individual-use prototype, not a financial, investment, or tax adviser. It provides no trade or money-movement actions. Forecasts are experimental, use only the history you import, and are not calibrated or backtested against your personal outcomes. Sparse histories get wider ranges; stale data is labeled, and balance alerts are suppressed for stale forecasts. Recurring-item detection is heuristic.
 
-The local MVP does not include bank aggregation, general-purpose or scanned-PDF statement extraction, licensed fundamentals/valuation feeds, company revenue/margin trends, analyst expectations, factor/sector data, ETF constituent overlap, allocations, regulatory review, production monitoring, or a validated model card. Investment scenario ranges resample historical daily returns independently; they are illustrative, not forecasts, and do not account for changing fundamentals, market regimes, fees, or taxes. Portfolio values depend on delayed public data, and unpriced holdings are identified rather than silently valued at zero. No investment output is a recommendation.
+The local MVP does not include bank aggregation, general-purpose or scanned-PDF statement extraction, licensed fundamentals/valuation feeds, company revenue/margin trends, analyst expectations, factor/sector data, ETF constituent overlap, recommended allocations, regulatory review, production monitoring, or a validated model card. Investment scenario ranges resample historical daily returns independently; they are illustrative, not forecasts, and do not account for changing fundamentals, market regimes, fees, or taxes. Portfolio values depend on delayed public data, and unpriced holdings are identified rather than silently valued at zero. No investment output is a recommendation.
+
+User-entered holding targets are comparisons, not suggested or optimized allocations; they do not include unrecorded cash or tax lots. Saved portfolio reviews do not refresh automatically. Account balances and recorded holdings are separate and are not reconciled; do not add them together as if they were distinct assets.
+
+Earlier versions rounded entered holding quantities and expense ratios to two decimal places. Check and re-enter those values if needed. Older saved research reports may also contain misaligned correlations or fee estimates that treat missing fees as zero; rerun the analysis to use the corrected calculations.
 
 For budgeting suggestions, Ledgerline compares current category spending with the median of the previous six complete calendar months, only when enough history exists. Suggestions are based on your own history, not peer benchmarks.
 

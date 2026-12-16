@@ -233,7 +233,6 @@ AuditEvent(actor, action, resource, timestamp)
 | **1. Personal finance MVP** | Months 2–5 | Aggregation and upload, categorization, dashboard, budgets, recurring bills, 90-day forecast, alerts, delete flow | Closed beta with about 200 users; forecast calibration on target |
 | **2. Goals and scenarios** | Months 5–7 | Goal templates, what-if engine, debt payoff comparison, explained suggestions | Goal-setting adoption ≥40% of beta users |
 | **3. Investment research** | Months 7–10 | Stock and ETF reports, portfolio fit, allocation exploration, backtest reporting | Independent quant and compliance review passed |
-| **4. Public launch (US)** | Months 10–12 | Hardening, SOC 2 Type II underway, pricing | Launch readiness review |
 | **5. Expansion** | Year 2 | Tax-aware features, households, more asset classes, guided chat, possibly the EU/UK | Prioritized by usage data |
 
 ---
@@ -255,19 +254,6 @@ AuditEvent(actor, action, resource, timestamp)
 2. An education and analysis framing is both legally sound and useful enough to pay for.
 3. Aggregator coverage and data quality are good enough for the target segment's banks and brokers.
 4. Aggregator and market data costs per user fit within the subscription price.
-
-## 12. Open questions to resolve before development
-1. Which markets launch first, and is this a US-only MVP?
-2. Is it acceptable to register as an RIA if counsel advises it, or is the product strictly education-only?
-3. What business model and price point, and will there be any partnerships or affiliate revenue?
-4. Which asset classes are in the MVP (stocks and ETFs only, or mutual funds too)?
-5. Does the product need to use real-time or delayed market data, and what is the budget for it?
-6. Will users' data ever be used for model training, and under what consent?
-7. Is there a conversational chat interface in the MVP, or only guided analysis?
-8. What are the retention periods and deletion SLAs?
-9.  Who is the accountable owner for model risk and compliance sign-off?
-10. Are there partnerships with existing institutions (for example, an employer benefit channel) that would change the target users or the data access?
-
 
 
 I need you to creat for me what is in this: MD #attachment:financial_assistant_plan.md 
