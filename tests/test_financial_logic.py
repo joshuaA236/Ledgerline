@@ -214,6 +214,46 @@ class LocalServiceTests(unittest.TestCase):
         db.APP_DIR, db.DB_PATH = self.original_dir, self.original_db
         self.temporary.cleanup()
 
+    def test_legacy_holding_migration_preserves_data_and_targets(self) -> None:
+        with db.connect() as connection:
+            connection.execute("DROP TABLE portfolio_targets")
+            connection.execute("DROP TABLE holdings")
+            connection.execute(
+                "CREATE TABLE holdings (ticker TEXT PRIMARY KEY, quantity REAL NOT NULL, cost_basis REAL NOT NULL, "
+                "expense_ratio REAL, updated_at TEXT NOT NULL)"
+            )
+            connection.execute(
+                "CREATE TABLE portfolio_targets (ticker TEXT PRIMARY KEY REFERENCES holdings(ticker) ON DELETE CASCADE, "
+                "target_percent REAL NOT NULL)"
+            )
+            connection.execute(
+                "INSERT INTO holdings VALUES ('VTI', 12.5, 987.65, 0.0003, '2026-01-02T03:04:05')"
+            )
+            connection.execute("INSERT INTO portfolio_targets VALUES ('VTI', 100)")
+            connection.execute("INSERT INTO portfolio_snapshot VALUES (1, '{}')")
+
+        db.initialize()
+
+        with db.connect() as connection:
+            holding = connection.execute("SELECT * FROM holdings").fetchone()
+            self.assertEqual(
+                tuple(holding),
+                ("VTI", "personal", 12.5, 987.65, 0.0003, "2026-01-02T03:04:05"),
+            )
+            self.assertEqual(connection.execute("SELECT target_percent FROM portfolio_targets WHERE ticker = 'VTI'").fetchone()[0], 100)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM portfolio_snapshot").fetchone()[0], 0)
+            primary_key = [
+                row["name"] for row in sorted(connection.execute("PRAGMA table_info(holdings)"), key=lambda item: item["pk"])
+                if row["pk"]
+            ]
+            self.assertEqual(primary_key, ["ticker", "account_type"])
+            self.assertEqual(list(connection.execute("PRAGMA foreign_key_list(portfolio_targets)")), [])
+            connection.execute(
+                "INSERT INTO holdings (ticker, account_type, quantity, cost_basis, expense_ratio, updated_at) "
+                "VALUES ('VTI', 'roth_ira', 3, 250, NULL, '2026-01-03')"
+            )
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM holdings WHERE ticker = 'VTI'").fetchone()[0], 2)
+
     def test_import_idempotency_forecast_budget_alerts_and_delete(self) -> None:
         today = date.today()
         with db.connect() as connection:

@@ -3,6 +3,11 @@
 const app = document.querySelector("#app");
 const CONSENT_VERSION = "1.2";
 const CONSENT_STORAGE_KEY = "ledgerline-consent-v1.2";
+const HOLDING_ACCOUNT_TYPES = Object.freeze({
+  personal: "Personal Investments (taxable)",
+  roth_ira: "Roth IRA",
+  "401k": "401(k)",
+});
 const CURRENCY = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 });
 const CURRENCY_CENTS = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const NAV = [
@@ -280,7 +285,7 @@ async function renderResearch() {
     ? `<div class="table-wrap"><table><thead><tr><th>Ticker</th><th>Data as of</th><th>Saved</th><th>Model</th><th></th></tr></thead><tbody>${reports.map((report) => `<tr><td><strong>${esc(report.ticker)}</strong></td><td>${esc(shortDate(report.data_as_of))}</td><td>${esc(shortDate(report.created_at))}</td><td>${esc(report.model_version)}</td><td><button class="button button-small" data-action="open-report" data-id="${esc(report.id)}">Open report</button></td></tr>`).join("")}</tbody></table></div>`
     : `<p class="muted small">Research reports you run are saved here with the data date, model version, and input hash.</p>`;
   const list = holdings.length
-    ? `<div class="table-wrap"><table><thead><tr><th>Ticker</th><th>Units</th><th>Cost basis</th><th>Expense ratio</th><th></th></tr></thead><tbody>${holdings.map((item) => `<tr><td><strong>${esc(item.ticker)}</strong></td><td>${esc(item.quantity)}</td><td>${money(item.cost_basis)}</td><td>${item.expense_ratio == null ? "Not entered" : pct(item.expense_ratio, 2)}</td><td><div class="button-row"><button class="button button-small" data-action="edit-holding" data-ticker="${esc(item.ticker)}" data-quantity="${esc(item.quantity)}" data-cost-basis="${esc(item.cost_basis)}" data-expense-ratio="${esc(item.expense_ratio ?? "")}" aria-label="Edit ${esc(item.ticker)} holding">Edit</button><button class="button button-small button-danger" data-action="delete-holding" data-ticker="${esc(item.ticker)}">Remove</button></div></td></tr>`).join("")}</tbody></table></div>`
+    ? `<div class="table-wrap"><table><thead><tr><th>Ticker</th><th>Account</th><th>Units</th><th>Cost basis</th><th>Expense ratio</th><th></th></tr></thead><tbody>${holdings.map((item) => `<tr><td><strong>${esc(item.ticker)}</strong></td><td>${esc(item.account_type_label || HOLDING_ACCOUNT_TYPES[item.account_type])}</td><td>${esc(item.quantity)}</td><td>${money(item.cost_basis)}</td><td>${item.expense_ratio == null ? "Not entered" : pct(item.expense_ratio, 2)}</td><td><div class="button-row"><button class="button button-small" data-action="edit-holding" data-ticker="${esc(item.ticker)}" data-account-type="${esc(item.account_type)}" data-quantity="${esc(item.quantity)}" data-cost-basis="${esc(item.cost_basis)}" data-expense-ratio="${esc(item.expense_ratio ?? "")}" aria-label="Edit ${esc(item.ticker)} holding in ${esc(HOLDING_ACCOUNT_TYPES[item.account_type])}">Edit</button><button class="button button-small button-danger" data-action="delete-holding" data-ticker="${esc(item.ticker)}" data-account-type="${esc(item.account_type)}">Remove</button></div></td></tr>`).join("")}</tbody></table></div>`
     : `<p class="muted small">No holdings recorded. Add positions you already own to see basic concentration estimates.</p>`;
   const form = `<form id="research-form" class="form-grid">
     <div class="field"><label for="ticker">US ticker</label><input id="ticker" name="ticker" required maxlength="12" pattern="[A-Za-z0-9.^-]{1,12}" placeholder="e.g. VTI"></div>
@@ -291,9 +296,11 @@ async function renderResearch() {
   </form>`;
   const addHolding = `<form id="holding-form" class="form-grid">
     <div class="field"><label for="holding-ticker">Ticker</label><input id="holding-ticker" name="ticker" required maxlength="12"></div>
+    <div class="field"><label for="holding-account-type">Account type</label><select id="holding-account-type" name="account_type">${Object.entries(HOLDING_ACCOUNT_TYPES).map(([value, label]) => `<option value="${value}">${esc(label)}</option>`).join("")}</select></div>
     <div class="field"><label for="holding-quantity">Units owned</label><input id="holding-quantity" name="quantity" type="number" min="0" step="any" required></div>
     <div class="field"><label for="holding-cost">Total cost basis (USD)</label><input id="holding-cost" name="cost_basis" type="number" min="0" step="0.01" value="0"></div>
     <div class="field"><label for="holding-fee">Expense ratio (optional)</label><input id="holding-fee" name="expense_ratio" type="number" min="0" max="1" step="0.0001" placeholder="e.g. 0.0003"><span class="field-help">Enter as a decimal: 0.0003 = 0.03%. Check values saved in older versions; they may have been rounded.</span></div>
+    <input type="hidden" name="previous_account_type" value="">
     <div class="full-width button-row"><button class="button" type="submit" data-holding-submit>Save holding locally</button><button class="button" type="button" data-action="cancel-holding-edit" hidden>Cancel edit</button><div class="form-result" aria-live="polite"></div></div>
   </form>`;
   const portfolioReview = holdings.length
@@ -460,7 +467,7 @@ document.addEventListener("click", async (event) => {
       toast("Goal removed.");
       await navigate("goals");
     } else if (action === "delete-holding") {
-      await api(`/api/holdings/${encodeURIComponent(button.dataset.ticker)}`, { method: "DELETE" });
+      await api(`/api/holdings/${encodeURIComponent(button.dataset.ticker)}/${encodeURIComponent(button.dataset.accountType)}`, { method: "DELETE" });
       toast("Holding removed.");
       await navigate("research");
     } else if (action === "edit-holding") {
@@ -468,6 +475,8 @@ document.addEventListener("click", async (event) => {
       if (!form) throw new Error("The holding form is not available.");
       form.elements.namedItem("ticker").value = button.dataset.ticker;
       form.elements.namedItem("ticker").readOnly = true;
+      form.elements.namedItem("account_type").value = button.dataset.accountType;
+      form.elements.namedItem("previous_account_type").value = button.dataset.accountType;
       form.elements.namedItem("quantity").value = button.dataset.quantity;
       form.elements.namedItem("cost_basis").value = button.dataset.costBasis;
       form.elements.namedItem("expense_ratio").value = button.dataset.expenseRatio;
@@ -663,7 +672,7 @@ function researchResult(result) {
   const priceRows = rows.map((row) => `<tr><td>${esc(shortDate(row.date))}</td><td>${money(row.close, true)}</td></tr>`).join("");
   const scenarioRows = Object.entries(result.scenario_multiples).map(([key, multiple]) => `<tr><td>${esc(key.toUpperCase())}</td><td>${pct(multiple - 1)}</td><td>${money(result.scenario_amounts[key], true)}</td></tr>`).join("");
   const holdings = result.portfolio.holdings.length
-    ? `<div class="small">${result.portfolio.holdings.map((item) => `${esc(item.ticker)} ${item.market_value == null ? "price unavailable" : money(item.market_value)}`).join(" · ")}</div>`
+    ? `<div class="small">${result.portfolio.holdings.map((item) => `${esc(item.ticker)} · ${esc(item.account_type_label || HOLDING_ACCOUNT_TYPES[item.account_type])}: ${item.market_value == null ? "price unavailable" : money(item.market_value)}`).join(" · ")}</div>`
     : `<span class="muted small">Add holdings for a concentration estimate.</span>`;
   return `<div class="stack">
     <section class="card">
@@ -684,6 +693,7 @@ function portfolioReviewResult(report) {
     const historical = holding.historical;
     return `<tr>
       <td><strong>${esc(holding.ticker)}</strong><small>${esc(holding.asset_class)}</small></td>
+      <td>${esc(holding.account_type_label || HOLDING_ACCOUNT_TYPES[holding.account_type])}</td>
       <td>${esc(holding.quantity)}</td>
       <td>${holding.price == null ? "—" : money(holding.price, true)}</td>
       <td>${holding.market_value == null ? "—" : money(holding.market_value)}</td>
@@ -712,14 +722,14 @@ function portfolioReviewResult(report) {
       <div class="section-head"><div><div class="eyebrow">${esc(report.source)} · Reviewed ${esc(shortDate(report.reviewed_at))}</div><h2>Current portfolio review</h2><p>Price dates ${esc(shortDate(report.oldest_price_as_of))} – ${esc(shortDate(report.data_as_of))}; each holding shows its own price date.</p></div></div>
       <div class="grid metric-grid">
         ${metricCard("Priced holdings value", money(report.market_value), "Unpriced holdings excluded", `${report.priced_count} of ${report.holding_count} holdings priced`)}
-        ${metricCard("Largest position", pct(report.largest_position_weight, 1), "Share of priced portfolio", "Current position values")}
-        ${metricCard("Top-five concentration", pct(report.top_five_concentration, 1), "Share of priced portfolio", "Current position values")}
+        ${metricCard("Largest position", pct(report.largest_position_weight, 1), "Share of priced portfolio", "Ticker value combined across accounts")}
+        ${metricCard("Top-five concentration", pct(report.top_five_concentration, 1), "Share of priced portfolio", "Ticker values combined across accounts")}
         ${metricCard("Gain/loss on entered basis", knownGainLoss, `Cost-basis coverage ${pct(report.cost_basis_coverage, 0)}`, "Not a tax calculation")}
         ${metricCard("Estimated annual fund fees", annualFees, `Expense-ratio coverage ${pct(report.fee_coverage, 0)}`, "Estimate from entered ratios")}
         ${metricCard("Weighted entered expense ratio", pct(report.weighted_expense_ratio, 3), "Only positions with a ratio entered", "Based on current priced values")}
       </div>
     </section>
-    ${card("Position-by-position review", "Historical metrics describe each ticker's price history, not your personal return.", `<div class="table-wrap"><table><thead><tr><th>Holding / approximate type</th><th>Units</th><th>Latest price</th><th>Market value</th><th>Weight</th><th>Cost basis</th><th>Gain / loss</th><th>Historical CAGR</th><th>Annualized volatility</th><th>Max drawdown</th><th>Expense ratio</th><th>Est. annual fee</th><th>Price date / status</th></tr></thead><tbody>${rows}</tbody></table></div>`)}
+    ${card("Position-by-position review", "Historical metrics describe each ticker's price history, not your personal return.", `<div class="table-wrap"><table><thead><tr><th>Holding / approximate type</th><th>Account</th><th>Units</th><th>Latest price</th><th>Market value</th><th>Weight</th><th>Cost basis</th><th>Gain / loss</th><th>Historical CAGR</th><th>Annualized volatility</th><th>Max drawdown</th><th>Expense ratio</th><th>Est. annual fee</th><th>Price date / status</th></tr></thead><tbody>${rows}</tbody></table></div>`)}
     <div class="grid two-col">
       ${card("Approximate asset mix", "Ticker-based labels only; not an analysis of funds' underlying holdings.", assetRows ? `<div class="table-wrap"><table><thead><tr><th>Group</th><th>Value</th><th>Weight</th></tr></thead><tbody>${assetRows}</tbody></table></div>` : `<p class="muted small">No holdings were priced.</p>`)}
       ${card("Historical portfolio proxy", "How today's share quantities would have moved over the shared price-history period.", proxy ? `<div class="grid metric-grid">${metricCard("Annualized return", pct(proxy.metrics.cagr, 1), `${proxy.observations} shared daily prices`, `${shortDate(proxy.start_date)} – ${shortDate(proxy.end_date)}`)}${metricCard("Annualized volatility", pct(proxy.metrics.volatility, 1), "Historical daily-return variation", `${proxy.holdings_used} priced holdings`)}${metricCard("Worst drawdown", pct(proxy.metrics.max_drawdown, 1), "Peak-to-trough decline", "Historical only")}</div><p class="disclaimer">This is a hypothetical history using today's share counts and available price history. It is not your actual account performance and does not include trades, deposits, withdrawals, or dividends.</p>` : `<p class="muted small">Not enough shared price history across priced holdings to calculate a portfolio proxy.</p>`)}

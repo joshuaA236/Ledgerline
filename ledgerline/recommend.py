@@ -266,11 +266,18 @@ def full_rebalance_plan(ctx: dict[str, Any], values: dict[str, float], targets: 
                         prices: dict[str, float | None]) -> dict[str, Any]:
     total = sum(values.values()) + max(cash, 0.0)
     trades = {t: targets.get(t, 0.0) * total - values.get(t, 0.0) for t in set(targets) | set(values)}
-    holding_rows = {row["ticker"]: row for row in ctx["holdings"]}
+    holding_rows: dict[str, dict[str, float]] = {}
+    for row in ctx["holdings"]:
+        holding = holding_rows.setdefault(row["ticker"], {"cost_basis": 0.0})
+        holding["cost_basis"] += row["cost_basis"]
     profile = ctx["profile"]
     rate = (profile.get("marginal_tax_rate_pct") or 0) / 100
     estimate = 0.0
-    estimate_possible = profile.get("tax_status") == "taxable" and rate > 0
+    has_non_taxable_account = any(row["account_type"] != "personal" for row in ctx["holdings"])
+    estimate_possible = (
+        profile.get("tax_status") == "taxable" and rate > 0
+        and not has_non_taxable_account
+    )
     rows = []
     for ticker, amount in trades.items():
         if abs(amount) < 1.0:
@@ -291,16 +298,30 @@ def full_rebalance_plan(ctx: dict[str, Any], values: dict[str, float], targets: 
                 estimate_possible = False
         rows.append(row)
     rows.sort(key=lambda item: item["amount"])
+    if estimate_possible and estimate > 0:
+        tax_note = (
+            "Tax-aware execution cannot be calculated reliably because Ledgerline does not store tax lots. "
+            "The rough figure uses your average cost per holding and entered marginal rate; actual tax depends on "
+            "the lots sold, holding periods, and account type."
+        )
+    elif has_non_taxable_account:
+        tax_note = (
+            "This combined portfolio includes retirement-account positions, but the plan does not assign trades to "
+            "accounts, so a tax estimate is unavailable."
+        )
+    else:
+        tax_note = (
+            "Tax-aware execution cannot be calculated reliably because Ledgerline does not store tax lots. "
+            "Enter taxable status and a marginal rate, with a cost basis for each holding sold, for a rough "
+            "average-cost estimate."
+        )
     return {
         "available": True, "cash": cash, "trades": rows, "turnover": sum(abs(v) for v in trades.values()) / 2 / total if total else 0.0,
         "costs": trade_costs(ctx, trades),
         "tax": {
             "reliable": False,
             "estimated_tax_on_sales": estimate if estimate_possible and estimate > 0 else None,
-            "note": ("Tax-aware execution cannot be calculated reliably because Ledgerline does not store tax lots. "
-                     + ("The rough figure uses your average cost per holding and entered marginal rate; actual tax depends on the lots sold, holding periods, and account type."
-                        if estimate_possible and estimate > 0 else
-                        "Enter taxable status and a marginal rate, with a cost basis for each holding sold, for a rough average-cost estimate.")),
+            "note": tax_note,
         },
         "note": "These are hypothetical trades for review. Ledgerline never places trades.",
     }

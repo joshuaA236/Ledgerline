@@ -12,7 +12,7 @@ from ledgerline import engine, universe
 from ledgerline.investor_profile import completeness, normalize_profile, rules as profile_rules
 from ledgerline.market import load_meta, load_prices
 
-ADVISOR_VERSION = "ledgerline-advisor-1.3"
+ADVISOR_VERSION = "ledgerline-advisor-1.4"
 STALE_DAYS = 10
 FIT_FRACTION = 0.05
 MIN_SHARED_OBS = 504
@@ -41,7 +41,9 @@ def _json_row(row: Any) -> dict[str, Any]:
 
 def load_context(connection: Any, *, today: date | None = None) -> dict[str, Any]:
     today = today or date.today()
-    holdings = [_json_row(row) for row in connection.execute("SELECT * FROM holdings WHERE quantity > 0 ORDER BY ticker")]
+    holdings = [_json_row(row) for row in connection.execute(
+        "SELECT * FROM holdings WHERE quantity > 0 ORDER BY ticker, account_type"
+    )]
     stored = connection.execute("SELECT profile_json, updated_at FROM investment_profile WHERE id = 1").fetchone()
     profile = normalize_profile(json.loads(stored["profile_json"]) if stored else None)
     rules = profile_rules(profile)
@@ -53,7 +55,7 @@ def load_context(connection: Any, *, today: date | None = None) -> dict[str, Any
         exposure_dates[row["fund"]] = row["as_of"]
     watchlist = [row["ticker"] for row in connection.execute("SELECT ticker FROM watchlist ORDER BY ticker")]
     targets = {row["ticker"]: row["target_percent"] for row in connection.execute("SELECT ticker, target_percent FROM portfolio_targets")}
-    held = [item["ticker"] for item in holdings]
+    held = sorted({item["ticker"] for item in holdings})
     tickers = sorted(set(universe.UNIVERSE) | set(watchlist) | set(profiles) | set(held))
     meta = load_meta(connection)
     since = (today - timedelta(days=366 * 11)).isoformat()
@@ -76,22 +78,25 @@ def load_context(connection: Any, *, today: date | None = None) -> dict[str, Any
         row["stale"] = bool(latest and (today - date.fromisoformat(latest["date"])).days > STALE_DAYS)
         priced.append(row)
     total = sum(row["value"] for row in priced if row["value"] is not None)
+    ticker_values: dict[str, float] = {}
     for row in priced:
         row["weight"] = row["value"] / total if row["value"] is not None and total > 0 else None
+        if row["value"] is not None:
+            ticker_values[row["ticker"]] = ticker_values.get(row["ticker"], 0.0) + row["value"]
     return {
         "today": today, "holdings": priced, "held": held, "profile": profile, "profile_status": completeness(profile),
         "profile_updated_at": stored["updated_at"] if stored else None, "rules": rules, "sec_profiles": profiles,
         "exposures": exposures, "exposure_dates": exposure_dates, "watchlist": watchlist, "targets": targets,
         "tickers": tickers, "meta": meta, "loaded": loaded, "series": series, "last": last, "info": info,
         "portfolio_value": float(total),
-        "weights": {row["ticker"]: row["weight"] for row in priced if row["weight"] is not None},
+        "weights": {ticker: value / total for ticker, value in ticker_values.items()} if total > 0 else {},
     }
 
 
 def context_digest(connection: Any, params: dict[str, Any]) -> str:
     parts: dict[str, Any] = {"version": ADVISOR_VERSION, "engine": engine.ENGINE_VERSION, "params": params}
     for name, query in (
-        ("holdings", "SELECT ticker, quantity, cost_basis, expense_ratio FROM holdings ORDER BY ticker"),
+        ("holdings", "SELECT ticker, account_type, quantity, cost_basis, expense_ratio FROM holdings ORDER BY ticker, account_type"),
         ("targets", "SELECT ticker, target_percent FROM portfolio_targets ORDER BY ticker"),
         ("profile", "SELECT profile_json FROM investment_profile"),
         ("watchlist", "SELECT ticker FROM watchlist ORDER BY ticker"),

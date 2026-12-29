@@ -397,6 +397,77 @@ class InvestingApiTests(unittest.TestCase):
         self.assertEqual(len(risk["correlation"]["matrix"]), 4)
         self.assertGreaterEqual(risk["metrics"]["cvar_95_1d"], risk["metrics"]["var_95_1d"] - 1e-12)
 
+    def test_same_ticker_positions_are_separate_and_aggregate_in_portfolio(self) -> None:
+        with db.connect() as connection:
+            original = [
+                dict(row) for row in connection.execute("SELECT * FROM holdings WHERE ticker = 'VTI'")
+            ]
+            original_target = connection.execute(
+                "SELECT target_percent FROM portfolio_targets WHERE ticker = 'VTI'"
+            ).fetchone()
+            connection.execute("DELETE FROM holdings WHERE ticker = 'VTI'")
+            connection.execute("DELETE FROM portfolio_targets WHERE ticker = 'VTI'")
+            price = connection.execute(
+                "SELECT close FROM price_cache WHERE ticker = 'VTI' ORDER BY date DESC LIMIT 1"
+            ).fetchone()[0]
+        invest_api.reset_caches()
+        before = self.call("GET", "/api/invest/portfolio")[1]["total_value"]
+        try:
+            for account_type, quantity, basis in (("personal", 1, 100), ("roth_ira", 2, 250)):
+                status, saved = self.call("PUT", "/api/holdings", {
+                    "ticker": "VTI", "account_type": account_type, "quantity": quantity,
+                    "cost_basis": basis, "expense_ratio": None,
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(saved["account_type"], account_type)
+
+            rows = self.call("GET", "/api/holdings")[1]
+            vti = [row for row in rows if row["ticker"] == "VTI"]
+            self.assertEqual({row["account_type"] for row in vti}, {"personal", "roth_ira"})
+            self.assertEqual({row["quantity"] for row in vti}, {1, 2})
+
+            portfolio = self.call("GET", "/api/invest/portfolio")[1]
+            self.assertEqual(portfolio["holding_count"], 6)
+            self.assertAlmostEqual(portfolio["total_value"], before + 3 * price, places=2)
+            vti_positions = [row for row in portfolio["holdings"] if row["ticker"] == "VTI"]
+            self.assertEqual({row["account_type"] for row in vti_positions}, {"personal", "roth_ira"})
+            self.assertAlmostEqual(sum(row["weight"] for row in vti_positions), 3 * price / portfolio["total_value"], places=6)
+            by_account = {row["name"]: row["value"] for row in portfolio["by_account"]}
+            self.assertAlmostEqual(by_account["Personal Investments (taxable)"], before + price, places=2)
+            self.assertAlmostEqual(by_account["Roth IRA"], 2 * price, places=2)
+
+            status, conflict = self.call("PUT", "/api/holdings", {
+                "ticker": "VTI", "account_type": "roth_ira", "previous_account_type": "personal",
+                "quantity": 1, "cost_basis": 100, "expense_ratio": None,
+            })
+            self.assertEqual(status, 409)
+            self.assertIn("already has a holding", conflict["detail"])
+
+            status, updated = self.call("PUT", "/api/holdings", {
+                "ticker": "VTI", "account_type": "401k", "previous_account_type": "personal",
+                "quantity": 1, "cost_basis": 100, "expense_ratio": None,
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(updated["account_type"], "401k")
+            self.assertEqual(self.call("DELETE", "/api/holdings/VTI/401k")[0], 200)
+            remaining = [row for row in self.call("GET", "/api/holdings")[1] if row["ticker"] == "VTI"]
+            self.assertEqual([(row["account_type"], row["quantity"]) for row in remaining], [("roth_ira", 2.0)])
+        finally:
+            with db.connect() as connection:
+                connection.execute("DELETE FROM holdings WHERE ticker = 'VTI'")
+                connection.execute("DELETE FROM portfolio_targets WHERE ticker = 'VTI'")
+                connection.executemany(
+                    "INSERT INTO holdings (ticker, account_type, quantity, cost_basis, expense_ratio, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        (row["ticker"], row["account_type"], row["quantity"], row["cost_basis"], row["expense_ratio"], row["updated_at"])
+                        for row in original
+                    ],
+                )
+                if original_target:
+                    connection.execute("INSERT INTO portfolio_targets VALUES ('VTI', ?)", (original_target[0],))
+            invest_api.reset_caches()
+
     def test_refresh_stores_prices_and_records_failures(self) -> None:
         histories = synthetic_histories(["SPY"], days=400, seed=3)
 

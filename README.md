@@ -49,12 +49,12 @@ python -m unittest discover -s tests -v
 ## Getting started
 
 1. Review and accept the local-storage and market-lookup consent notice.
-2. On **Investment research**, enter the ticker, units owned, total cost basis, and optional expense ratio for each holding. Add or correct cash, investment, and debt account balances under **Data & settings**.
-3. On **Portfolio**, select **Refresh delayed prices** to request a review. Enter a target percentage for every holding if you want to compare allocations.
+2. On **Investment research**, enter the ticker, account type, units owned, total cost basis, and optional expense ratio for each holding. The same ticker can be recorded separately in Personal Investments (taxable), a Roth IRA, and a 401(k). Add or correct cash, investment, and debt account balances under **Data & settings**.
+3. On **Portfolio**, select **Refresh delayed prices** to request a review. The overview combines holdings across account types; use the account filter to focus the holdings table on one account. Allocation targets are set once per ticker across the combined portfolio.
 4. On **Transactions**, import a supported statement and review its categories. Reconcile imported account balances with current statements.
 5. Use **Budgets**, **Goals**, **Scenarios**, and **Overview** to explore the imported data. Import more recent statements and update manual balances as needed.
 
-Portfolio holdings and account balances are independent records; Ledgerline does not reconcile them or automatically update account balances from securities prices.
+Portfolio holdings and account balances are independent records; Ledgerline does not reconcile them or automatically update account balances from securities prices. Existing holdings are migrated to Personal Investments (taxable), preserving their units, cost basis, expense ratio, and update time. The three account types are labels only: there is no account linking, custom label, or tax-aware execution.
 
 ## Features
 
@@ -69,6 +69,7 @@ After an explicit refresh, the page shows:
 - **Largest position:** its share of the priced portfolio.
 - **Historical volatility:** a proxy calculated using today's quantities over shared historical prices; the landing page displays it only with at least 64 shared price observations. It is not actual account performance.
 - **Holdings table:** ticker, units, latest available price, position value, weight, known gain or loss, and the price date. Dates can differ by holding.
+- **Account grouping:** each holding retains its account type, and the portfolio view can filter the holdings table by account while keeping totals and charts combined across accounts. Repeated tickers remain separate positions; security-level allocations and analyses combine their exposure.
 - **Approximate asset mix:** a chart using a small built-in ticker classification. BND, SCHD, VOO, VTI, VTIP, and VXUS have predefined labels; other symbols appear as **Unclassified**. It is not fund look-through or sector analysis.
 
 #### User-defined targets and insights

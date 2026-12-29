@@ -21,7 +21,7 @@ from urllib.request import Request, urlopen
 
 from ledgerline import invest_api
 from ledgerline.common import RequestError, now_iso
-from ledgerline.db import APP_DIR, connect, initialize
+from ledgerline.db import APP_DIR, HOLDING_ACCOUNT_TYPES, connect, initialize
 from ledgerline.market import download_history
 from ledgerline.quant import QUANT_MODEL_VERSION, bootstrap_ranges, correlation, historical_metrics, portfolio_beta
 from pypdf import PdfReader
@@ -692,14 +692,19 @@ def _portfolio_review(
     annual_fee_estimate = 0.0
     asset_values: dict[str, float] = {}
     data_dates = []
-    priced_holdings = []
+    histories_by_ticker: dict[str, list[dict[str, Any]]] = {}
+    quantities_by_ticker: dict[str, float] = {}
+    values_by_ticker: dict[str, float] = {}
 
     for holding in holdings:
         ticker = holding["ticker"]
+        account_type = holding.get("account_type", "personal")
+        account_type_label = HOLDING_ACCOUNT_TYPES[account_type]
         history = histories.get(ticker)
         if not history:
             reviewed.append({
-                "ticker": ticker, "quantity": holding["quantity"],
+                "ticker": ticker, "account_type": account_type, "account_type_label": account_type_label,
+                "quantity": holding["quantity"],
                 "cost_basis": holding["cost_basis"], "expense_ratio": holding["expense_ratio"],
                 "asset_class": ASSET_CLASS_BY_TICKER.get(ticker, "Unclassified"),
                 "price": None, "price_as_of": None, "market_value": None, "weight": None,
@@ -713,7 +718,8 @@ def _portfolio_review(
         market_value = holding["quantity"] * latest["close"]
         if not math.isfinite(market_value):
             reviewed.append({
-                "ticker": ticker, "quantity": holding["quantity"],
+                "ticker": ticker, "account_type": account_type, "account_type_label": account_type_label,
+                "quantity": holding["quantity"],
                 "cost_basis": holding["cost_basis"], "expense_ratio": holding["expense_ratio"],
                 "asset_class": ASSET_CLASS_BY_TICKER.get(ticker, "Unclassified"),
                 "price": latest["close"], "price_as_of": latest["date"],
@@ -732,7 +738,8 @@ def _portfolio_review(
         metrics = historical_metrics(prices) if len(prices) >= 2 else None
         is_stale = (date.today() - date.fromisoformat(latest["date"])).days > 14
         reviewed.append({
-            "ticker": ticker, "quantity": holding["quantity"],
+            "ticker": ticker, "account_type": account_type, "account_type_label": account_type_label,
+            "quantity": holding["quantity"],
             "cost_basis": basis, "expense_ratio": expense_ratio,
             "asset_class": ASSET_CLASS_BY_TICKER.get(ticker, "Unclassified"),
             "price": latest["close"], "price_as_of": latest["date"],
@@ -744,7 +751,9 @@ def _portfolio_review(
         })
         total_market_value += market_value
         data_dates.append(latest["date"])
-        priced_holdings.append((holding, history))
+        histories_by_ticker[ticker] = history
+        quantities_by_ticker[ticker] = quantities_by_ticker.get(ticker, 0.0) + holding["quantity"]
+        values_by_ticker[ticker] = values_by_ticker.get(ticker, 0.0) + market_value
         asset_class = ASSET_CLASS_BY_TICKER.get(ticker, "Unclassified")
         asset_values[asset_class] = asset_values.get(asset_class, 0.0) + market_value
         if basis > 0 and holding["quantity"] > 0:
@@ -757,14 +766,14 @@ def _portfolio_review(
     for holding in reviewed:
         if holding["market_value"] is not None and total_market_value > 0:
             holding["weight"] = holding["market_value"] / total_market_value
-    priced = sorted(
-        (holding["market_value"] for holding in reviewed if holding["market_value"] is not None),
-        reverse=True,
-    )
+    priced = sorted(values_by_ticker.values(), reverse=True)
     correlations = []
-    for index, (left, left_history) in enumerate(priced_holdings):
+    tickers = sorted(histories_by_ticker)
+    for index, left_ticker in enumerate(tickers):
+        left_history = histories_by_ticker[left_ticker]
         left_prices = {point["date"]: point["close"] for point in left_history}
-        for right, right_history in priced_holdings[index + 1:]:
+        for right_ticker in tickers[index + 1:]:
+            right_history = histories_by_ticker[right_ticker]
             right_prices = {point["date"]: point["close"] for point in right_history}
             common_dates = sorted(left_prices.keys() & right_prices.keys())
             value = (
@@ -775,23 +784,23 @@ def _portfolio_review(
                 if len(common_dates) >= 3 else None
             )
             correlations.append({
-                "left": left["ticker"], "right": right["ticker"],
+                "left": left_ticker, "right": right_ticker,
                 "correlation": value, "observations": max(0, len(common_dates) - 1),
             })
 
     portfolio_history = None
-    if priced_holdings:
-        histories_by_ticker = {
-            holding["ticker"]: {point["date"]: point["close"] for point in history}
-            for holding, history in priced_holdings
+    if histories_by_ticker:
+        close_by_ticker = {
+            ticker: {point["date"]: point["close"] for point in history}
+            for ticker, history in histories_by_ticker.items()
         }
-        common_dates = set.intersection(*(set(prices) for prices in histories_by_ticker.values()))
+        common_dates = set.intersection(*(set(prices) for prices in close_by_ticker.values()))
         ordered_dates = sorted(common_dates)
         if len(ordered_dates) >= 3:
             values = [
                 sum(
-                    holding["quantity"] * histories_by_ticker[holding["ticker"]][day]
-                    for holding, _ in priced_holdings
+                    quantity * close_by_ticker[ticker][day]
+                    for ticker, quantity in quantities_by_ticker.items()
                 )
                 for day in ordered_dates
             ]
@@ -801,11 +810,11 @@ def _portfolio_review(
                     "start_date": ordered_dates[0],
                     "end_date": ordered_dates[-1],
                     "observations": len(ordered_dates),
-                    "holdings_used": len(priced_holdings),
+                    "holdings_used": len(histories_by_ticker),
                 }
 
     holding_count = len(holdings)
-    priced_count = len(priced)
+    priced_count = sum(1 for item in reviewed if item["market_value"] is not None)
     return {
         "source": "Delayed daily prices from Stooq, with Yahoo fallback",
         "reviewed_at": now_iso(),
@@ -851,7 +860,7 @@ def _portfolio_review(
 
 
 def _portfolio_dashboard(connection: Any) -> dict[str, Any]:
-    holdings = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")]
+    holdings = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker, account_type")]
     targets = {
         row["ticker"]: row["target_percent"]
         for row in connection.execute("SELECT ticker, target_percent FROM portfolio_targets ORDER BY ticker")
@@ -860,14 +869,15 @@ def _portfolio_dashboard(connection: Any) -> dict[str, Any]:
     report = json.loads(row["report_json"]) if row else None
     insights: list[dict[str, str]] = []
     allocations: list[dict[str, Any]] = []
-    targets_complete = bool(holdings) and set(targets) == {item["ticker"] for item in holdings}
+    held_tickers = {item["ticker"] for item in holdings}
+    targets_complete = bool(holdings) and set(targets) == held_tickers
     targets_complete = targets_complete and abs(sum(targets.values()) - 100) < 0.005
     if report:
-        stale = [
+        stale = sorted({
             item["ticker"] for item in report["holdings"]
             if item["price_as_of"] and (date.today() - date.fromisoformat(item["price_as_of"])).days > 14
-        ]
-        missing = [item["ticker"] for item in report["holdings"] if item["market_value"] is None]
+        })
+        missing = sorted({item["ticker"] for item in report["holdings"] if item["market_value"] is None})
         if missing:
             insights.append({
                 "priority": "High", "title": "Prices unavailable",
@@ -882,13 +892,18 @@ def _portfolio_dashboard(connection: Any) -> dict[str, Any]:
             })
         usable = not missing and not stale and report["market_value"] > 0
         if targets_complete and usable:
+            current_by_ticker: dict[str, dict[str, float]] = {}
             for item in report["holdings"]:
-                target = targets[item["ticker"]] / 100
-                drift = item["weight"] - target
+                current = current_by_ticker.setdefault(item["ticker"], {"weight": 0.0, "market_value": 0.0})
+                current["weight"] += item["weight"] or 0.0
+                current["market_value"] += item["market_value"] or 0.0
+            for ticker, current in current_by_ticker.items():
+                target = targets[ticker] / 100
+                drift = current["weight"] - target
                 allocations.append({
-                    "ticker": item["ticker"], "current": item["weight"], "target": target,
+                    "ticker": ticker, "current": current["weight"], "target": target,
                     "drift": drift, "target_value": round(report["market_value"] * target, 2),
-                    "difference": round(report["market_value"] * target - item["market_value"], 2),
+                    "difference": round(report["market_value"] * target - current["market_value"], 2),
                 })
             for item in sorted(allocations, key=lambda value: abs(value["drift"]), reverse=True):
                 if abs(item["drift"]) + 1e-12 >= 0.01:
@@ -1144,7 +1159,10 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                     ])
             elif path == "/api/holdings":
                 with connect() as connection:
-                    self._json([_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")])
+                    self._json([
+                        {**_row_dict(row), "account_type_label": HOLDING_ACCOUNT_TYPES[row["account_type"]]}
+                        for row in connection.execute("SELECT * FROM holdings ORDER BY ticker, account_type")
+                    ])
             elif path == "/api/portfolio":
                 with connect() as connection:
                     self._json(_portfolio_dashboard(connection))
@@ -1187,7 +1205,7 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                 self._json(invest_api.dispatch("POST", path, {}, self._json_body()))
             elif path == "/api/portfolio/review":
                 with connect() as connection:
-                    holdings = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")]
+                    holdings = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker, account_type")]
                 if not holdings:
                     raise RequestError(409, "Add at least one holding before reviewing your portfolio.")
                 self._review_portfolio(holdings)
@@ -1333,17 +1351,39 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/invest/"):
                 self._json(invest_api.dispatch("DELETE", path, {}, {}))
                 return
-            match = re.fullmatch(r"/api/(goals|holdings)/([^/]+)", path)
+            match = re.fullmatch(r"/api/(goals|holdings)/([^/]+)(?:/([^/]+))?", path)
             if match:
-                kind, identifier = match.group(1), unquote(match.group(2))
-                table, column, value = ("goals", "id", identifier) if kind == "goals" else ("holdings", "ticker", identifier.upper())
+                kind, identifier, account_type = match.groups()
+                identifier = unquote(identifier)
                 with connect() as connection:
-                    cursor = connection.execute(f"DELETE FROM {table} WHERE {column} = ?", (value,))
+                    if kind == "goals":
+                        cursor = connection.execute("DELETE FROM goals WHERE id = ?", (identifier,))
+                        resource = identifier
+                    elif account_type is not None:
+                        account_type = unquote(account_type)
+                        if account_type not in HOLDING_ACCOUNT_TYPES:
+                            raise RequestError(400, "Choose a supported holding account type.")
+                        cursor = connection.execute(
+                            "DELETE FROM holdings WHERE ticker = ? AND account_type = ?",
+                            (identifier.upper(), account_type),
+                        )
+                        resource = f"{identifier.upper()}:{account_type}"
+                    else:
+                        cursor = connection.execute(
+                            "DELETE FROM holdings WHERE ticker = ? AND account_type = 'personal'",
+                            (identifier.upper(),),
+                        )
+                        resource = f"{identifier.upper()}:personal"
                     if not cursor.rowcount:
                         raise RequestError(404, f"{kind[:-1].title()} not found.")
                     if kind == "holdings":
+                        connection.execute(
+                            "DELETE FROM portfolio_targets WHERE ticker = ? "
+                            "AND NOT EXISTS (SELECT 1 FROM holdings WHERE ticker = ?)",
+                            (identifier.upper(), identifier.upper()),
+                        )
                         connection.execute("DELETE FROM portfolio_snapshot")
-                    _audit(connection, f"delete_{kind[:-1]}", value)
+                    _audit(connection, f"delete_{kind[:-1]}", resource)
                 self._json({"deleted": True})
             elif path == "/api/data":
                 with connect() as connection:
@@ -1673,6 +1713,14 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         ticker = str(body.get("ticker", "")).upper().strip()
         if not re.fullmatch(r"[A-Z0-9.^-]{1,12}", ticker):
             raise RequestError(400, "Enter a valid US ticker symbol.")
+        account_type = str(body.get("account_type", "personal")).strip()
+        if account_type not in HOLDING_ACCOUNT_TYPES:
+            raise RequestError(400, "Choose a supported holding account type.")
+        previous_account_type = body.get("previous_account_type")
+        if previous_account_type in ("", None):
+            previous_account_type = None
+        elif previous_account_type not in HOLDING_ACCOUNT_TYPES:
+            raise RequestError(400, "Choose a supported original holding account type.")
         quantity = self._number(body.get("quantity"), "Quantity", maximum=100_000_000, precision=None)
         cost_basis = self._number(body.get("cost_basis", 0), "Cost basis")
         expense_ratio = body.get("expense_ratio")
@@ -1681,15 +1729,36 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         else:
             expense_ratio = self._number(expense_ratio, "Expense ratio", maximum=1, precision=None)
         with connect() as connection:
-            connection.execute(
-                "INSERT INTO holdings (ticker, quantity, cost_basis, expense_ratio, updated_at) VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(ticker) DO UPDATE SET quantity = excluded.quantity, cost_basis = excluded.cost_basis, "
-                "expense_ratio = excluded.expense_ratio, updated_at = excluded.updated_at",
-                (ticker, quantity, cost_basis, expense_ratio, now_iso()),
-            )
+            if previous_account_type is not None:
+                exists = connection.execute(
+                    "SELECT 1 FROM holdings WHERE ticker = ? AND account_type = ?",
+                    (ticker, previous_account_type),
+                ).fetchone()
+                if exists is None:
+                    raise RequestError(404, "Holding not found.")
+                if account_type != previous_account_type and connection.execute(
+                    "SELECT 1 FROM holdings WHERE ticker = ? AND account_type = ?",
+                    (ticker, account_type),
+                ).fetchone():
+                    raise RequestError(409, f"{ticker} already has a holding in {HOLDING_ACCOUNT_TYPES[account_type]}.")
+                connection.execute(
+                    "UPDATE holdings SET account_type = ?, quantity = ?, cost_basis = ?, expense_ratio = ?, updated_at = ? "
+                    "WHERE ticker = ? AND account_type = ?",
+                    (account_type, quantity, cost_basis, expense_ratio, now_iso(), ticker, previous_account_type),
+                )
+            else:
+                connection.execute(
+                    "INSERT INTO holdings (ticker, account_type, quantity, cost_basis, expense_ratio, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(ticker, account_type) DO UPDATE SET "
+                    "quantity = excluded.quantity, cost_basis = excluded.cost_basis, "
+                    "expense_ratio = excluded.expense_ratio, updated_at = excluded.updated_at",
+                    (ticker, account_type, quantity, cost_basis, expense_ratio, now_iso()),
+                )
             connection.execute("DELETE FROM portfolio_snapshot")
-            _audit(connection, "save_holding", ticker)
-            result = _row_dict(connection.execute("SELECT * FROM holdings WHERE ticker = ?", (ticker,)).fetchone())
+            _audit(connection, "save_holding", f"{ticker}:{account_type}")
+            result = _row_dict(connection.execute(
+                "SELECT * FROM holdings WHERE ticker = ? AND account_type = ?", (ticker, account_type)
+            ).fetchone())
         self._json(result)
 
     def _save_portfolio_targets(self, body: dict[str, Any]) -> None:
@@ -1704,7 +1773,7 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
             raise RequestError(400, "Target percentages can have at most two decimal places.")
         values = {ticker: round(value, 2) for ticker, value in values.items()}
         with connect() as connection:
-            tickers = {row["ticker"] for row in connection.execute("SELECT ticker FROM holdings")}
+            tickers = {row["ticker"] for row in connection.execute("SELECT DISTINCT ticker FROM holdings")}
             if not tickers or set(values) != tickers:
                 raise RequestError(400, "Provide a target for every current holding.")
             if abs(sum(values.values()) - 100) >= 0.005:
@@ -1729,7 +1798,7 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
                 histories[ticker] = history
         report = _portfolio_review(holdings, histories, failures)
         with connect() as connection:
-            current = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")]
+            current = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker, account_type")]
             if current != holdings:
                 raise RequestError(409, "Holdings changed during the review. Please refresh prices again.")
             connection.execute(
@@ -1753,24 +1822,32 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
         except RequestError:
             beta = None
         with connect() as connection:
-            holdings = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker")]
+            holdings = [_row_dict(row) for row in connection.execute("SELECT * FROM holdings ORDER BY ticker, account_type")]
             valued = []
             market_values = {}
+            position_values = []
             price_history: dict[str, list[dict[str, Any]]] = {}
             for holding in holdings:
                 try:
                     prices_for_holding, _ = _parse_market_history(holding["ticker"])
                     value = holding["quantity"] * prices_for_holding[-1]["close"]
-                    market_values[holding["ticker"]] = value
+                    market_values[holding["ticker"]] = market_values.get(holding["ticker"], 0.0) + value
+                    position_values.append((holding, value))
                     price_history[holding["ticker"]] = prices_for_holding
-                    valued.append({**holding, "market_value": round(value, 2), "price_status": "available"})
+                    valued.append({
+                        **holding, "account_type_label": HOLDING_ACCOUNT_TYPES[holding["account_type"]],
+                        "market_value": round(value, 2), "price_status": "available",
+                    })
                 except RequestError as exc:
-                    valued.append({**holding, "market_value": None, "price_status": str(exc)})
+                    valued.append({
+                        **holding, "account_type_label": HOLDING_ACCOUNT_TYPES[holding["account_type"]],
+                        "market_value": None, "price_status": str(exc),
+                    })
             existing_total = sum(market_values.values())
             weight = (market_values.get(ticker, 0) + amount) / (existing_total + amount) if existing_total + amount else None
             concentration = sum(sorted(market_values.values(), reverse=True)[:5]) / existing_total if existing_total else None
-            fee_total = sum(holding["expense_ratio"] * market_values.get(holding["ticker"], 0) for holding in holdings if holding["expense_ratio"] is not None)
-            fee_value = sum(market_values.get(holding["ticker"], 0) for holding in holdings if holding["expense_ratio"] is not None)
+            fee_total = sum(holding["expense_ratio"] * value for holding, value in position_values if holding["expense_ratio"] is not None)
+            fee_value = sum(value for holding, value in position_values if holding["expense_ratio"] is not None)
             blended_fee = fee_total / fee_value if fee_value else None
             proposed_values = dict(market_values)
             proposed_values[ticker] = proposed_values.get(ticker, 0) + amount
@@ -1809,7 +1886,10 @@ class LedgerlineHandler(BaseHTTPRequestHandler):
             report["limitations"].append("The latest available market data is more than 14 days old.")
         profile = {
             "horizon_years": horizon, "proposed_amount": amount,
-            "holdings_snapshot": [{"ticker": item["ticker"], "quantity": item["quantity"], "expense_ratio": item["expense_ratio"]} for item in holdings],
+            "holdings_snapshot": [{
+                "ticker": item["ticker"], "account_type": item["account_type"],
+                "quantity": item["quantity"], "expense_ratio": item["expense_ratio"],
+            } for item in holdings],
         }
         assumptions = {
             "market_source": "Stooq with public fallback for delayed daily prices",

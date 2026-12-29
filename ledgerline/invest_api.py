@@ -17,7 +17,7 @@ from ledgerline import investor_profile, universe
 from ledgerline.advisor import ADVISOR_VERSION, STALE_DAYS, context_digest, discover, load_context, portfolio_exposure
 from ledgerline.analysis import optimizer_run
 from ledgerline.common import RequestError, now_iso
-from ledgerline.db import connect
+from ledgerline.db import HOLDING_ACCOUNT_TYPES, connect
 from ledgerline.insights import (
     action_center, held_model, model_evaluation, performance_context, portfolio_forecast, portfolio_health, risk_dashboard,
     scenario_analysis, ticker_forecast,
@@ -451,19 +451,30 @@ def portfolio_view(connection: Any) -> dict[str, Any]:
             known_basis_value += holding["value"]
             known_gain += gain
         rows.append({
-            "ticker": holding["ticker"], "name": info["name"], "asset_class": info["class_label"], "group": info["group"],
+            "ticker": holding["ticker"], "account_type": holding["account_type"],
+            "account_type_label": HOLDING_ACCOUNT_TYPES[holding["account_type"]],
+            "name": info["name"], "asset_class": info["class_label"], "group": info["group"],
             "region": info["region"], "quantity": holding["quantity"], "cost_basis": holding["cost_basis"], "expense_ratio": holding["expense_ratio"],
             "price": holding["price"], "price_date": holding["price_date"], "stale": holding["stale"], "value": holding["value"],
             "weight": holding["weight"], "gain_loss": gain, "gain_loss_pct": gain / holding["cost_basis"] if gain is not None else None,
             "day_change": change, "classified": info["classified"], "target": ctx["targets"].get(holding["ticker"]),
         })
-    weights = {h["ticker"]: h["weight"] for h in priced if h["weight"]}
+    account_values: dict[str, float] = {}
+    for holding in priced:
+        account_type = holding["account_type"]
+        account_values[account_type] = account_values.get(account_type, 0.0) + holding["value"]
     total = ctx["portfolio_value"]
+    weights = ctx["weights"]
     performance = performance_context(ctx)
     model = held_model(ctx)
     risk = risk_dashboard(ctx, model)
     return jsonable({
         "holdings": sorted(rows, key=lambda r: -(r["value"] or -1)), "total_value": total, "priced_count": len(priced), "holding_count": len(ctx["holdings"]),
+        "account_types": [{"value": key, "label": label} for key, label in HOLDING_ACCOUNT_TYPES.items()],
+        "by_account": [
+            {"name": HOLDING_ACCOUNT_TYPES[key], "value": value, "weight": value / total if total > 0 else None}
+            for key, value in sorted(account_values.items(), key=lambda item: -item[1])
+        ],
         "day_change": day_change if priced else None, "day_change_pct": day_change / (total - day_change) if priced and total - day_change > 0 else None,
         "known_gain_loss": known_gain, "basis_coverage": known_basis_value / total if total > 0 else None,
         "by_class": _agg(ctx, weights, lambda t: ctx["info"][t]["class_label"]), "by_group": _agg(ctx, weights, lambda t: ctx["info"][t]["group"]),
@@ -520,7 +531,8 @@ def dashboard(connection: Any) -> dict[str, Any]:
     return {
         "portfolio": {k: view[k] for k in ("total_value", "day_change", "day_change_pct", "known_gain_loss", "basis_coverage", "holding_count", "priced_count", "data")},
         "performance": view["performance"], "allocation": {"by_class": view["by_class"], "by_region": view["by_region"], "holdings": [
-            {"ticker": h["ticker"], "weight": h["weight"], "value": h["value"]} for h in view["holdings"] if h["weight"]]},
+            {"ticker": h["ticker"], "account_type_label": h["account_type_label"], "weight": h["weight"], "value": h["value"]}
+            for h in view["holdings"] if h["weight"]]},
         "profile_status": view["profile_status"], "health": {"summary": bundle["health"]["summary"], "top_actions": actions[:3]},
         "opportunities": opportunities[:4],
         "allocation_changes": [{k: r[k] for k in ("ticker", "name", "category", "current_weight", "suggested_weight", "change_value")}

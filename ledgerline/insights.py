@@ -560,11 +560,14 @@ def performance_context(ctx: dict[str, Any]) -> dict[str, Any] | None:
     held = [r for r in ctx["holdings"] if r["ticker"] in ctx["loaded"] and r["value"] is not None]
     if not held:
         return None
-    aligned = engine.align_prices(ctx["series"], [r["ticker"] for r in held], min_obs=60, max_obs=2520)
+    tickers = sorted({r["ticker"] for r in held})
+    aligned = engine.align_prices(ctx["series"], tickers, min_obs=60, max_obs=2520)
     if not aligned["tickers"]:
         return None
     used = aligned["tickers"]
-    quantity = {r["ticker"]: r["quantity"] for r in held}
+    quantity: dict[str, float] = {}
+    for row in held:
+        quantity[row["ticker"]] = quantity.get(row["ticker"], 0.0) + row["quantity"]
     close_maps = {t: {p["date"]: p["close"] for p in ctx["loaded"][t]} for t in used}
     values = np.array([sum(quantity[t] * close_maps[t][d] for t in used) for d in aligned["dates"]])
     adjusted = aligned["prices"] @ np.array([quantity[t] for t in used])

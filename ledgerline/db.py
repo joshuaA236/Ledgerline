@@ -6,6 +6,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from collections.abc import Iterator
 
+
+HOLDING_ACCOUNT_TYPES = {
+    "personal": "Personal Investments (taxable)",
+    "roth_ira": "Roth IRA",
+    "401k": "401(k)",
+}
+
 APP_DIR = Path(os.environ.get("LEDGERLINE_HOME", Path.home() / ".ledgerline")).expanduser()
 DB_PATH = APP_DIR / "ledgerline.sqlite3"
 
@@ -70,14 +77,16 @@ CREATE TABLE IF NOT EXISTS debt_comparisons (
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS holdings (
-    ticker TEXT PRIMARY KEY,
+    ticker TEXT NOT NULL,
+    account_type TEXT NOT NULL DEFAULT 'personal' CHECK(account_type IN ('personal', 'roth_ira', '401k')),
     quantity REAL NOT NULL CHECK(quantity >= 0),
     cost_basis REAL NOT NULL DEFAULT 0,
     expense_ratio REAL CHECK(expense_ratio IS NULL OR (expense_ratio >= 0 AND expense_ratio <= 1)),
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (ticker, account_type)
 );
 CREATE TABLE IF NOT EXISTS portfolio_targets (
-    ticker TEXT PRIMARY KEY REFERENCES holdings(ticker) ON DELETE CASCADE,
+    ticker TEXT PRIMARY KEY,
     target_percent REAL NOT NULL CHECK(target_percent >= 0 AND target_percent <= 100)
 );
 CREATE TABLE IF NOT EXISTS portfolio_snapshot (
@@ -225,3 +234,58 @@ def initialize() -> None:
     with connect() as connection:
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(SCHEMA)
+        _migrate_holding_accounts(connection)
+
+
+def _migrate_holding_accounts(connection: sqlite3.Connection) -> None:
+    table_info = list(connection.execute("PRAGMA table_info(holdings)"))
+    columns = {row["name"] for row in table_info}
+    primary_key = [row["name"] for row in sorted(table_info, key=lambda item: item["pk"]) if row["pk"]]
+    rebuild_holdings = "account_type" not in columns or primary_key != ["ticker", "account_type"]
+    rebuild_targets = bool(list(connection.execute("PRAGMA foreign_key_list(portfolio_targets)")))
+    if not rebuild_holdings and not rebuild_targets:
+        return
+
+    targets = [
+        (row["ticker"], row["target_percent"])
+        for row in connection.execute("SELECT ticker, target_percent FROM portfolio_targets")
+    ]
+    foreign_keys_enabled = connection.execute("PRAGMA foreign_keys").fetchone()[0]
+    connection.execute("PRAGMA foreign_keys = OFF")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        if rebuild_holdings:
+            account_type = "account_type" if "account_type" in columns else "'personal'"
+            connection.execute(
+                "CREATE TABLE holdings_new ("
+                "ticker TEXT NOT NULL, "
+                "account_type TEXT NOT NULL DEFAULT 'personal' CHECK(account_type IN ('personal', 'roth_ira', '401k')), "
+                "quantity REAL NOT NULL CHECK(quantity >= 0), "
+                "cost_basis REAL NOT NULL DEFAULT 0, "
+                "expense_ratio REAL CHECK(expense_ratio IS NULL OR (expense_ratio >= 0 AND expense_ratio <= 1)), "
+                "updated_at TEXT NOT NULL, PRIMARY KEY (ticker, account_type))"
+            )
+            connection.execute(
+                "INSERT INTO holdings_new (ticker, account_type, quantity, cost_basis, expense_ratio, updated_at) "
+                f"SELECT ticker, {account_type}, quantity, cost_basis, expense_ratio, updated_at FROM holdings"
+            )
+            connection.execute("DROP TABLE holdings")
+            connection.execute("ALTER TABLE holdings_new RENAME TO holdings")
+            connection.execute("DELETE FROM portfolio_snapshot")
+        if rebuild_targets:
+            connection.execute("DROP TABLE portfolio_targets")
+            connection.execute(
+                "CREATE TABLE portfolio_targets ("
+                "ticker TEXT PRIMARY KEY, "
+                "target_percent REAL NOT NULL CHECK(target_percent >= 0 AND target_percent <= 100))"
+            )
+            connection.executemany(
+                "INSERT INTO portfolio_targets (ticker, target_percent) VALUES (?, ?)", targets
+            )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        if foreign_keys_enabled:
+            connection.execute("PRAGMA foreign_keys = ON")

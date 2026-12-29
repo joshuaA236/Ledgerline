@@ -168,8 +168,8 @@ async function renderMyPortfolio() {
       ${section("No holdings yet", "Add what you own on the Research page, then refresh market data.", `<div class="button-row"><button class="button button-primary" data-page="research">Add holdings</button></div>`)}`);
     return;
   }
-  const rows = v.holdings.map((h) => `<tr>
-    <td><strong>${esc(h.ticker)}</strong><small>${esc(h.name)}</small></td><td>${esc(h.asset_class)}${h.classified ? "" : ` <span class="badge badge-est" title="Assumed to be equity">Unclassified</span>`}</td>
+  const rows = v.holdings.map((h) => `<tr data-account-type="${esc(h.account_type)}">
+    <td><strong>${esc(h.ticker)}</strong><small>${esc(h.name)}</small></td><td><span class="chip">${esc(h.account_type_label)}</span></td><td>${esc(h.asset_class)}${h.classified ? "" : ` <span class="badge badge-est" title="Assumed to be equity">Unclassified</span>`}</td>
     <td class="num">${Number(h.quantity).toLocaleString("en-US", { maximumFractionDigits: 4 })}</td><td class="num">${h.price == null ? "—" : money(h.price, true)}<small>${esc(h.price_date ? shortDate(h.price_date) : "no price")}${h.stale ? ` <span class="badge badge-medium">stale</span>` : ""}</small></td>
     <td class="num">${h.value == null ? "—" : money(h.value)}</td><td class="num">${pct(h.weight, 1)}</td>
     <td class="num ${h.day_change >= 0 ? "positive" : "negative"}">${h.day_change == null ? "—" : signedMoney(h.day_change)}</td>
@@ -180,7 +180,8 @@ async function renderMyPortfolio() {
   const sector = v.by_sector.items.length
     ? `${chartBox("pf-sector", "Sector exposure", "chart-short")}<p class="disclaimer">Look-through sector data covers ${pct(v.by_sector.coverage, 0)} of your holdings. Import fund exposures in Data &amp; Settings for fuller coverage.</p>`
     : `<p class="muted">Sector exposure is unavailable. Import security profiles or fund exposures in Data &amp; Settings to measure it.</p>`;
-  const targets = `<form id="portfolio-targets-form" class="form-grid">${v.holdings.map((h) => `<div class="field"><label for="target-${esc(h.ticker)}">${esc(h.ticker)} target (%)</label><input id="target-${esc(h.ticker)}" name="${esc(h.ticker)}" type="number" min="0" max="100" step="0.01" value="${esc(v.targets[h.ticker] ?? "")}" required></div>`).join("")}<div class="full-width"><button class="button" type="submit">Save targets</button><div class="form-result" aria-live="polite"></div></div></form>`;
+  const targets = `<form id="portfolio-targets-form" class="form-grid">${[...new Set(v.holdings.map((h) => h.ticker))].sort().map((ticker) => `<div class="field"><label for="target-${esc(ticker)}">${esc(ticker)} target (%)</label><input id="target-${esc(ticker)}" name="${esc(ticker)}" type="number" min="0" max="100" step="0.01" value="${esc(v.targets[ticker] ?? "")}" required></div>`).join("")}<div class="full-width"><button class="button" type="submit">Save targets</button><div class="form-result" aria-live="polite"></div></div></form>`;
+  const accountFilter = `<div class="field"><label for="portfolio-account-filter">Filter holdings by account</label><select id="portfolio-account-filter"><option value="all">All accounts</option>${v.account_types.map((account) => `<option value="${esc(account.value)}">${esc(account.label)}</option>`).join("")}</select></div>`;
   setPage(`${pageHeading("My Portfolio", "Your holdings, allocation and performance context.", lastFreshness)}
     <div class="stack">
     ${dataBanner(v.data)}
@@ -193,14 +194,16 @@ async function renderMyPortfolio() {
     </div>
     <div class="grid two-col">${section("Value history", "Today's holdings over time; not your actual account performance.", perf ? `${chartBox("pf-performance", "Portfolio value history")}${returns}<p class="disclaimer">${esc(perf.disclosure)}</p>` : `<p class="muted">Refresh prices to see history.</p>`, "fact")}
     ${section("Allocation by holding", "Share of priced value", chartBox("pf-holdings", "Allocation by holding"), "fact")}</div>
-    <div class="grid three-col">${section("Asset class", "", chartBox("pf-class", "Allocation by asset class", "chart-short"), "fact")}${section("Region", "", chartBox("pf-region", "Allocation by region", "chart-short"), "fact")}${section("Sector", "", sector, "fact")}</div>
-    ${section("Holdings", "Prices are delayed closes. Gain/loss uses the total cost basis you entered.", `<div class="table-wrap"><table class="holdings-table"><thead><tr><th>Holding</th><th>Asset class</th><th>Units</th><th>Price</th><th>Value</th><th>Weight</th><th>Day change</th><th>Gain / loss</th><th>Your target</th></tr></thead><tbody>${rows}</tbody></table></div>`, "fact")}
-    ${section("Your allocation targets", "Optional. Enter a target for every holding (total 100%). The Health findings flag drift of five points or more.", targets)}
+    <div class="grid three-col">${section("By account", "Share of priced portfolio value", chartBox("pf-account", "Allocation by account type", "chart-short"), "fact")}${section("Asset class", "", chartBox("pf-class", "Allocation by asset class", "chart-short"), "fact")}${section("Region", "", chartBox("pf-region", "Allocation by region", "chart-short"), "fact")}</div>
+    ${section("Sector", "", sector, "fact")}
+    ${section("Holdings", "Prices are delayed closes. Gain/loss uses the cost basis for each account position. The account filter only changes this table; portfolio totals and charts remain combined. Targets apply once per ticker across all accounts.", `${accountFilter}<div class="table-wrap"><table class="holdings-table"><thead><tr><th>Holding</th><th>Account</th><th>Asset class</th><th>Units</th><th>Price</th><th>Value</th><th>Weight</th><th>Day change</th><th>Gain / loss</th><th>Your target</th></tr></thead><tbody>${rows}</tbody></table></div>`, "fact")}
+    ${section("Your allocation targets", "Optional. Set a combined target for each ticker (total 100%). The Health findings flag drift of five points or more.", targets)}
     <p class="disclaimer">Holdings and manually entered account balances are separate records. Price history is delayed and may be incomplete.</p>
     </div>`);
   if (perf) queueChart("pf-performance", "line", { title: "Value of today's holdings", xType: "date", height: 260, yFormat: (x) => money(x), series: [{ name: "Value", points: perf.series.map((row) => ({ x: row.date, y: row.value })) }] });
   const priced = v.holdings.filter((h) => h.weight);
-  queueChart("pf-holdings", "donut", { title: "Allocation by holding", slices: priced.map((h) => ({ label: h.ticker, value: h.weight })), valueFormat: (x) => pct(x, 1), centerLabel: "Priced" });
+  queueChart("pf-holdings", "donut", { title: "Allocation by holding and account", slices: priced.map((h) => ({ label: `${h.ticker} · ${h.account_type_label}`, value: h.weight })), valueFormat: (x) => pct(x, 1), centerLabel: "Priced" });
+  queueChart("pf-account", "donut", { title: "Allocation by account type", slices: v.by_account.map((account) => ({ label: account.name, value: account.weight })), valueFormat: (x) => pct(x, 1), centerLabel: "Portfolio" });
   queueChart("pf-class", "donut", { title: "Allocation by asset class", slices: v.by_class.map((i) => ({ label: i.name, value: i.weight })), valueFormat: (x) => pct(x, 1) });
   queueChart("pf-region", "donut", { title: "Allocation by region", slices: v.by_region.map((i) => ({ label: i.name, value: i.weight })), valueFormat: (x) => pct(x, 1) });
   if (v.by_sector.items.length) queueChart("pf-sector", "bar", { title: "Sector exposure", horizontal: true, valueFormat: (x) => pct(x, 1), bars: v.by_sector.items.map((i) => ({ label: i.name, value: i.weight })) });
@@ -816,6 +819,12 @@ document.addEventListener("change", (event) => {
   if (event.target.id === "fc-real" && INV.lastForecast) {
     INV.real = event.target.checked;
     showPortfolioForecast(INV.lastForecast);
+  }
+  if (event.target.id === "portfolio-account-filter") {
+    const accountType = event.target.value;
+    document.querySelectorAll(".holdings-table tbody tr").forEach((row) => {
+      row.hidden = accountType !== "all" && row.dataset.accountType !== accountType;
+    });
   }
 });
 
